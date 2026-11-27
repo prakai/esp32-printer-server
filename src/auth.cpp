@@ -55,8 +55,8 @@ void Auth::begin() {
   pinMode(AUTH_FACTORY_RESET_PIN, INPUT_PULLUP);
 #endif
 
-  Serial.printf("[Auth] 管理员账号 '%s'，密码%s\n",
-                _user.c_str(), _customPass ? "已自定义" : "仍是出厂默认（请尽快修改）");
+  Serial.printf("[Auth] Admin account '%s', password %s\n",
+                _user.c_str(), _customPass ? "customized" : "still factory default (please change it soon)");
 }
 
 void Auth::_loadOrCreate() {
@@ -75,7 +75,7 @@ void Auth::_loadOrCreate() {
     _hashHex    = _hashPassword(AUTH_DEFAULT_PASS);
     _customPass = false;
     _save();
-    Serial.println("[Auth] 未找到管理员凭据，已写入出厂默认账号/密码");
+    Serial.println("[Auth] Admin credentials not found, wrote factory default account/password");
   }
 }
 
@@ -110,12 +110,12 @@ void Auth::_registerFail(String& errOut) {
       if (_lockDurationMs > AUTH_LOCKOUT_MAX_MS) _lockDurationMs = AUTH_LOCKOUT_MAX_MS;
     }
   }
-  Serial.printf("[Auth] 登录失败 %u 次%s\n", (unsigned)_failCount,
-                remain ? "（已进入锁定）" : "");
+  Serial.printf("[Auth] Login failed %u time(s)%s\n", (unsigned)_failCount,
+                remain ? "(locked out)" : "");
   if (remain) {
-    errOut = "连续输错多次，请 " + String(remain / 1000) + " 秒后再试";
+    errOut = "Too many failed attempts, try again in " + String(remain / 1000) + " s";
   } else {
-    errOut = "账号或密码错误（还剩 " + String(AUTH_MAX_FAILS - _failCount) + " 次机会）";
+    errOut = "Wrong username or password (" + String(AUTH_MAX_FAILS - _failCount) + " attempts left)";
   }
 }
 
@@ -141,7 +141,7 @@ String Auth::_issueToken() {
       unsigned long age = now - _sessions[i].lastSeen;
       if (age >= oldest) { oldest = age; slot = i; }
     }
-    Serial.printf("[Auth] 会话已满，淘汰最旧会话（已闲置 %lus）\n", oldest / 1000);
+    Serial.printf("[Auth] Session table full, evicting oldest session (idle %lus)\n", oldest / 1000);
     if (_activeSessions) _activeSessions--;
   }
 
@@ -201,7 +201,7 @@ void Auth::_expireSessions() {
 bool Auth::login(const String& username, const String& password,
                  String& tokenOut, String& errOut) {
   if (isLockedOut()) {
-    errOut = "连续输错太多次，请 " + String(lockoutRemainingMs() / 1000 + 1) + " 秒后再试";
+    errOut = "Too many failed attempts, try again in " + String(lockoutRemainingMs() / 1000 + 1) + " s";
     return false;
   }
   // 锁定期已过：重新给 AUTH_MAX_FAILS 次机会（旧版计数不清零，过期后输错一次就再锁）
@@ -221,28 +221,28 @@ bool Auth::login(const String& username, const String& password,
 
   tokenOut = _issueToken();
   if (tokenOut.length() == 0) {
-    errOut = "登录会话已满，请稍后再试";
+    errOut = "Too many active sessions, please try again later";
     return false;
   }
-  Serial.printf("[Auth] 登录成功（当前会话 %u 个）\n", (unsigned)_activeSessions);
+  Serial.printf("[Auth] Login OK (%u active session(s))\n", (unsigned)_activeSessions);
   return true;
 }
 
 bool Auth::changePassword(const String& oldPass, const String& newPass, String& errOut) {
   if (newPass.length() < AUTH_PASS_MIN_LEN) {
-    errOut = "密码至少 " + String(AUTH_PASS_MIN_LEN) + " 位";
+    errOut = "Password must be at least " + String(AUTH_PASS_MIN_LEN) + " characters";
     return false;
   }
   if (newPass.length() > AUTH_PASS_MAX_LEN) {
-    errOut = "密码最多 " + String(AUTH_PASS_MAX_LEN) + " 位";
+    errOut = "Password must be at most " + String(AUTH_PASS_MAX_LEN) + " characters";
     return false;
   }
   if (_hashPassword(oldPass) != _hashHex) {
-    errOut = "原密码不正确";
+    errOut = "Current password is incorrect";
     return false;
   }
   if (oldPass == newPass) {
-    errOut = "新密码不能与原密码相同";
+    errOut = "New password must differ from the current one";
     return false;
   }
 
@@ -255,7 +255,7 @@ bool Auth::changePassword(const String& oldPass, const String& newPass, String& 
   _dropAllSessions();
   _failCount   = 0;
   _lockUntilMs = 0;
-  Serial.println("[Auth] 管理员密码已更新，所有会话已登出");
+  Serial.println("[Auth] Admin password updated, all sessions logged out");
   return true;
 }
 
@@ -268,7 +268,7 @@ bool Auth::clearPassword() {
   _failCount      = 0;
   _lockUntilMs    = 0;
   _lockDurationMs = AUTH_LOCKOUT_BASE_MS;
-  Serial.printf("[Auth] 已恢复出厂默认密码（%s / %s）\n", AUTH_DEFAULT_USER, AUTH_DEFAULT_PASS);
+  Serial.printf("[Auth] Factory default password restored (%s / %s)\n", AUTH_DEFAULT_USER, AUTH_DEFAULT_PASS);
   return true;
 }
 
@@ -289,10 +289,10 @@ void Auth::task() {
     if (waitRelease) return;
     if (_holdStartMs == 0) {
       _holdStartMs = millis();
-      Serial.printf("[Auth] BOOT 键按下，继续按住 %u 秒可清空管理员密码\n",
+      Serial.printf("[Auth] BOOT pressed, keep holding for %u s to clear the admin password\n",
                     (unsigned)(AUTH_FACTORY_HOLD_MS / 1000));
     } else if (millis() - _holdStartMs >= AUTH_FACTORY_HOLD_MS) {
-      Serial.println("[Auth] BOOT 长按到位 → 清空管理员密码");
+      Serial.println("[Auth] BOOT long press reached -> clearing admin password");
       clearPassword();
       _holdStartMs = 0;
       waitRelease = true;

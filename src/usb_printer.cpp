@@ -39,7 +39,7 @@ bool UsbPrinter::begin() {
   _usbLock = xSemaphoreCreateMutex();
   _infoLock = xSemaphoreCreateMutex();
   if (_usbLock == nullptr) {
-    Serial.println("[USB] 创建互斥锁失败");
+    Serial.println("[USB] Failed to create mutex");
     return false;
   }
 
@@ -48,7 +48,7 @@ bool UsbPrinter::begin() {
   // 所以放在 begin() 里。
   if (_rxBuf == nullptr) {
     _rxBuf = (uint8_t*)malloc(USB_RX_BUFFER_SIZE);
-    if (_rxBuf == nullptr) Serial.println("[USB] IN 回读缓冲分配失败，双向状态不可用");
+    if (_rxBuf == nullptr) Serial.println("[USB] IN readback buffer allocation failed, bidirectional status unavailable");
   }
 #endif
 
@@ -58,7 +58,7 @@ bool UsbPrinter::begin() {
   };
   esp_err_t err = usb_host_install(&hostConfig);
   if (err != ESP_OK) {
-    Serial.printf("[USB] Host install 失败: %s\n", esp_err_to_name(err));
+    Serial.printf("[USB] Host install failed: %s\n", esp_err_to_name(err));
     return false;
   }
 
@@ -76,11 +76,11 @@ bool UsbPrinter::begin() {
   };
   err = usb_host_client_register(&clientConfig, &_clientHandle);
   if (err != ESP_OK) {
-    Serial.printf("[USB] Client 注册失败: %s\n", esp_err_to_name(err));
+    Serial.printf("[USB] Client registration failed: %s\n", esp_err_to_name(err));
     return false;
   }
 
-  Serial.println("[USB] Host 就绪，等待打印机接入...");
+  Serial.println("[USB] Host ready, waiting for a printer...");
   return true;
 }
 
@@ -153,7 +153,7 @@ void UsbPrinter::task() {
       unsigned long now = millis();
       if (now - _lastReidentMs > 60000) {
         _lastReidentMs = now;
-        Serial.println("[USB] 控制通道已恢复，重试识别打印机...");
+        Serial.println("[USB] Control channel recovered, retrying printer identification...");
         _resolveIdentity();
       }
     }
@@ -192,7 +192,7 @@ void UsbPrinter::_clientEventCallback(const usb_host_client_event_msg_t* m, void
 void UsbPrinter::_handleClientEvent(const usb_host_client_event_msg_t* m) {
   switch (m->event) {
     case USB_HOST_CLIENT_EVENT_NEW_DEV:
-      Serial.printf("[USB] 检测到新设备，地址 %d\n", m->new_dev.address);
+      Serial.printf("[USB] New device detected, address %d\n", m->new_dev.address);
       markStage("new-dev", __LINE__);
       // 仅置标志，真正打开延后到 task() 循环里做。
       // 原因：本回调由 usb_host_client_handle_events() 内部触发，若在此直接同步
@@ -205,7 +205,7 @@ void UsbPrinter::_handleClientEvent(const usb_host_client_event_msg_t* m) {
       }
       break;
     case USB_HOST_CLIENT_EVENT_DEV_GONE:
-      Serial.println("[USB] 设备已拔出");
+      Serial.println("[USB] Device unplugged");
       markStage("dev-gone", __LINE__);
       if (m->dev_gone.dev_hdl != _deviceHandle) break;
       _closing = true;
@@ -225,7 +225,7 @@ bool UsbPrinter::_openDevice(uint8_t devAddr) {
   esp_err_t err = usb_host_device_open(_clientHandle, devAddr, &_deviceHandle);
   if (err != ESP_OK) {
     _ui.lastError = (int)err;
-    Serial.printf("[USB] 打开设备失败: %s\n", esp_err_to_name(err));
+    Serial.printf("[USB] Failed to open device: %s\n", esp_err_to_name(err));
     return false;
   }
 
@@ -267,7 +267,7 @@ bool UsbPrinter::_openDevice(uint8_t devAddr) {
   _strMfg = _strProd = _strSer = "";
 
   if (!_findPrinterInterface()) {
-    Serial.println("[USB] 未找到打印机类接口（可能不是打印机，或走厂商私有协议）");
+    Serial.println("[USB] No printer-class interface found (maybe not a printer, or it uses a vendor-specific protocol)");
     markStage("iface-fail", __LINE__);
     _closeDevice();
     return false;
@@ -305,7 +305,7 @@ bool UsbPrinter::_openDevice(uint8_t devAddr) {
 
   _state = PRINTER_READY;
   markStage("ready", __LINE__);
-  Serial.printf("[USB] 打印机就绪: %s %s\n", _pi.mfg.c_str(), _pi.mdl.c_str());
+  Serial.printf("[USB] Printer ready: %s %s\n", _pi.mfg.c_str(), _pi.mdl.c_str());
   return true;
 }
 
@@ -353,7 +353,7 @@ static bool isDefinitelyNotPrinterClass(uint8_t cls) {
 bool UsbPrinter::_findPrinterInterface() {
   const usb_config_desc_t* cfg = nullptr;
   if (usb_host_get_active_config_descriptor(_deviceHandle, &cfg) != ESP_OK) {
-    Serial.println("[USB] 读取配置描述符失败");
+    Serial.println("[USB] Failed to read configuration descriptor");
     return false;
   }
 
@@ -437,12 +437,12 @@ bool UsbPrinter::_findPrinterInterface() {
 
       if (c.cls == USB_CLASS_PRINTER && c.proto == USB_PROTOCOL_IPPUSB) ippCount++;
 
-      Serial.printf("[USB] 接口 #%d class=%02X/%02X/%02X OUT=0x%02X(%uB) IN=0x%02X(%uB) → %d 分%s\n",
+      Serial.printf("[USB] Interface #%d class=%02X/%02X/%02X OUT=0x%02X(%uB) IN=0x%02X(%uB) -> score %d%s\n",
                     c.num, c.cls, c.sub, c.proto,
                     c.epOut, (unsigned)c.outMps, c.epIn, (unsigned)c.inMps,
                     score,
-                    score == 0    ? " 跳过" :
-                    score >= 90   ? " 标准打印机接口" : " 候选(厂商私有)");
+                    score == 0    ? " skipped" :
+                    score >= 90   ? " standard printer interface" : " candidate (vendor-specific)");
 
       if (score > best.score) best = c;
     }
@@ -451,8 +451,8 @@ bool UsbPrinter::_findPrinterInterface() {
 
   if (offset != totalLen || _ifaceCount != cfg->bNumInterfaces) return false;
   if (best.score <= 0 || best.epOut == 0) {
-    Serial.printf("[USB] 未找到可用打印接口 VID=%04X PID=%04X"
-                  "（可能不是打印机，或走尚未收录的厂商私有协议）\n", _ui.vid, _ui.pid);
+    Serial.printf("[USB] No usable print interface found, VID=%04X PID=%04X"
+                  "(maybe not a printer, or it uses a vendor-specific protocol not yet supported)\n", _ui.vid, _ui.pid);
     return false;
   }
 
@@ -470,15 +470,15 @@ bool UsbPrinter::_findPrinterInterface() {
               printerTestFlag(_ui.vid, _ui.pid, Q_IPP_OVER_USB, false);
 
   if (best.cls == USB_CLASS_PRINTER && best.sub != USB_SUBCLASS_PRINTER) {
-    Serial.printf("[USB] 提示: 接口子类=0x%02X（非标准 0x01），仍尝试接管\n", best.sub);
+    Serial.printf("[USB] Note: interface subclass=0x%02X (non-standard, expected 0x01), trying to claim anyway\n", best.sub);
   }
 
-  Serial.printf("[USB] 选定接口 #%d class=%02X/%02X/%02X(%s) OUT=0x%02X(%uB) IN=0x%02X(%uB) 得分=%d\n",
+  Serial.printf("[USB] Selected interface #%d class=%02X/%02X/%02X(%s) OUT=0x%02X(%uB) IN=0x%02X(%uB) score=%d\n",
                 _ifaceNum, best.cls, best.sub, best.proto,
                 _ippIface            ? "IPP-over-USB" :
-                best.proto == USB_PROTOCOL_BIDIR  ? "双向" :
-                best.proto == USB_PROTOCOL_UNIDIR ? "单向" :
-                best.proto == USB_PROTOCOL_1284   ? "1284.4" : "厂商私有",
+                best.proto == USB_PROTOCOL_BIDIR  ? "bidirectional" :
+                best.proto == USB_PROTOCOL_UNIDIR ? "unidirectional" :
+                best.proto == USB_PROTOCOL_1284   ? "1284.4" : "vendor-specific",
                 _epOut, (unsigned)_epOutMps, _epIn, (unsigned)_epInMps, best.score);
   return true;
 }
@@ -488,11 +488,11 @@ bool UsbPrinter::_claimInterface() {
   esp_err_t err = usb_host_interface_claim(_clientHandle, _deviceHandle, _ifaceNum, 0);
   if (err != ESP_OK) {
     _ui.lastError = (int)err;
-    Serial.printf("[USB] 声明接口失败: %s\n", esp_err_to_name(err));
+    Serial.printf("[USB] Failed to claim interface: %s\n", esp_err_to_name(err));
     return false;
   }
   _ifaceClaimed = true;
-  Serial.printf("[USB] 已声明接口 #%d\n", _ifaceNum);
+  Serial.printf("[USB] Claimed interface #%d\n", _ifaceNum);
   return true;
 }
 
@@ -553,7 +553,7 @@ void UsbPrinter::_closeDevice() {
 #if ENABLE_PORT_STATUS_POLL
   _portPollDisabled = false;
 #endif
-  Serial.println("[USB] 设备连接已断开");
+  Serial.println("[USB] Device disconnected");
 }
 
 void UsbPrinter::_clearDeviceInfo() {
@@ -755,7 +755,7 @@ void UsbPrinter::_resolveIdentity() {
   if (profName) {
     _pi.mdl = String(profName);
     gotModel = true;
-    Serial.printf("[USB] 机型库识别: %s\n", _pi.mdl.c_str());
+    Serial.printf("[USB] Identified by printer DB: %s\n", _pi.mdl.c_str());
   }
 
   // 2) IEEE 1284 Device ID —— 机型库没登记时尝试读取标准身份信息。
@@ -763,7 +763,7 @@ void UsbPrinter::_resolveIdentity() {
   if (!gotModel && ctrlAllowed() && !_ctrlHung) {
     if (_getDeviceId() && _pi.mdl.length()) {
       gotModel = true;
-      Serial.printf("[USB] Device ID 识别: %s %s\n", _pi.mfg.c_str(), _pi.mdl.c_str());
+      Serial.printf("[USB] Identified by Device ID: %s %s\n", _pi.mfg.c_str(), _pi.mdl.c_str());
     }
   }
 
@@ -775,7 +775,7 @@ void UsbPrinter::_resolveIdentity() {
     if (_strProd.length()) {
       _pi.mdl = _strProd;
       gotModel = true;
-      Serial.printf("[USB] 字符串描述符识别: %s\n", _strProd.c_str());
+      Serial.printf("[USB] Identified by string descriptor: %s\n", _strProd.c_str());
     }
   }
 
@@ -788,7 +788,7 @@ void UsbPrinter::_resolveIdentity() {
     char buf[32];
     snprintf(buf, sizeof(buf), "USB Printer %04X:%04X", _ui.vid, _ui.pid);
     _pi.mdl = String(buf);
-    Serial.printf("[USB] 未能识别型号，显示为: %s\n", buf);
+    Serial.printf("[USB] Model not identified, shown as: %s\n", buf);
   }
   if (_infoLock) xSemaphoreGive(_infoLock);
 }
@@ -869,8 +869,8 @@ int UsbPrinter::sendData(const uint8_t* data, size_t length, uint32_t timeoutMs)
   if (_stallUntilMs != 0) {
     if ((long)(_stallUntilMs - millis()) > 0) {
       _txErrors++;
-      _setLastError(String("打印机无响应，保护中（") +
-                   String((int)((_stallUntilMs - millis()) / 1000)) + " 秒后重试）");
+      _setLastError(String("Printer not responding, in protection mode (retry in ") +
+                   String((int)((_stallUntilMs - millis()) / 1000)) + " s)");
       return -5;
     }
     _stallUntilMs = 0;
@@ -879,7 +879,7 @@ int UsbPrinter::sendData(const uint8_t* data, size_t length, uint32_t timeoutMs)
   // 拿到锁才算独占 USB client，避免与 usb task 并发
   if (xSemaphoreTake(_usbLock, pdMS_TO_TICKS(2000)) != pdTRUE) {
     _txErrors++;
-    _setLastError("USB 总线忙，获取锁超时");
+    _setLastError("USB bus busy, lock timeout");
     return -2;
   }
 
@@ -929,13 +929,13 @@ int UsbPrinter::sendData(const uint8_t* data, size_t length, uint32_t timeoutMs)
 
     if (!ok) {
       _txErrors++;
-      _setLastError(String("USB 传输失败 status=") + String(st) +
-                   (_recoverCount ? "（已尝试自动恢复）" : ""));
+      _setLastError(String("USB transfer failed, status=") + String(st) +
+                   (_recoverCount ? " (auto-recovery attempted)" : ""));
       _consecTimeouts++;
       if (_consecTimeouts >= USB_STALL_MAX_TIMEOUTS) {
         _consecTimeouts = 0;
         _stallUntilMs = millis() + USB_STALL_COOLDOWN_MS;
-        Serial.printf("[USB] 打印机连续多次无响应，进入 %lus 快速失败保护（保持网页可用）\n",
+        Serial.printf("[USB] Printer unresponsive several times in a row, entering %lus fail-fast protection (keeps the web UI responsive)\n",
                       (unsigned long)(USB_STALL_COOLDOWN_MS / 1000));
       }
       rc = -4;
@@ -970,11 +970,11 @@ bool UsbPrinter::softReset() {
     // _lastError 与 sendData() 里其他写入点在同一个 _usbLock 保护下，
     // 这里也必须持锁再写，否则与打印任务并发写同一个 String 会崩。
     if (xSemaphoreTake(_usbLock, pdMS_TO_TICKS(1000)) == pdTRUE) {
-      _setLastError("该机型不响应控制传输（机型库已登记），软复位不可用；"
-                   "如需恢复请断电重启打印机");
+      _setLastError("This printer model does not respond to control transfers (listed in printer DB), soft reset unavailable; "
+                   "power-cycle the printer to recover");
       xSemaphoreGive(_usbLock);
     }
-    Serial.println("[USB] 软复位跳过：本机型不应答控制传输（Q_NO_CTRL）");
+    Serial.println("[USB] Soft reset skipped: this model does not answer control transfers (Q_NO_CTRL)");
     return false;
   }
   if (xSemaphoreTake(_usbLock, pdMS_TO_TICKS(1000)) != pdTRUE) return false;
@@ -1024,7 +1024,7 @@ bool UsbPrinter::_recoverLocked() {
   if (!failRecoverAllowed() || !_clearBulkHalt()) return false;
 
   _recoverCount++;
-  Serial.println("[USB] 打印机连续无响应，尝试自动恢复（免断电）...");
+  Serial.println("[USB] Printer unresponsive, attempting auto-recovery (no power cycle)...");
   markStage("recover", __LINE__);
 
   // 先停常驻 IN，禁止取消回调在恢复期间续传；尚未完成就交给 task 后续处理。
@@ -1068,7 +1068,7 @@ bool UsbPrinter::_recoverLocked() {
       _writeChunk(kEscAt,    sizeof(kEscAt),    sent, st, USB_RECOVER_MAX_WAIT_MS);
     }
   } else {
-    Serial.println("[USB] 跳过收尾序列注入：本机型数据流为封包/自描述格式或纯透传模式");
+    Serial.println("[USB] Skipping tail sequence injection: this model uses a packetized/self-describing data stream or pure passthrough mode");
   }
 
   // 不管成不成，先解除快速失败冷却，让下一次作业/重试能立刻再试
@@ -1078,9 +1078,9 @@ bool UsbPrinter::_recoverLocked() {
 
   bool ok = clsOk || wrote;
   if (ok) _recoverOk++;
-  const char* tailMsg = injectOk ? (wrote ? "已下发" : "写不进") : "已跳过";
-  Serial.printf("[USB] 自动恢复结束：类软复位=%s 收尾序列=%s（累计 %u 次，救回 %u 次）\n",
-                clsOk ? "OK" : "无应答", tailMsg,
+  const char* tailMsg = injectOk ? (wrote ? "sent" : "write failed") : "skipped";
+  Serial.printf("[USB] Auto-recovery finished: class soft reset=%s tail sequence=%s (total %u, recovered %u)\n",
+                clsOk ? "OK" : "no reply", tailMsg,
                 (unsigned)_recoverCount, (unsigned)_recoverOk);
   return ok;
 #endif
@@ -1145,7 +1145,7 @@ void UsbPrinter::_startInStream() {
   _inBusy = true;
   _inStreamDisabled = false;
   _inRetryAtMs = 0;
-  Serial.printf("[USB] 已开启 IN 回读 (EP 0x%02X, %uB)\n", _epIn, (unsigned)sz);
+  Serial.printf("[USB] IN readback enabled (EP 0x%02X, %uB)\n", _epIn, (unsigned)sz);
 #endif
 }
 
@@ -1175,7 +1175,7 @@ void UsbPrinter::_onInDone(usb_transfer_t* t) {
   if (!stopping) {
     _inStreamDisabled = true;
     _inRetryAtMs = millis() + IN_STREAM_RETRY_MS;
-    Serial.printf("[USB] IN 回读中断 status=%d，稍后重试\n", status);
+    Serial.printf("[USB] IN readback interrupted, status=%d, will retry\n", status);
   }
 }
 
@@ -1259,30 +1259,30 @@ bool UsbPrinter::bidirAllowed() const {
 
 String UsbPrinter::getStallReason() const {
   if (!isStalled()) return String("");
-  return String("打印机无响应，保护中（") +
-         String((int)((_stallUntilMs - millis()) / 1000)) + " 秒后重试）";
+  return String("Printer not responding, in protection mode (retry in ") +
+         String((int)((_stallUntilMs - millis()) / 1000)) + " s)";
 }
 
 String UsbPrinter::getStateText() const {
   switch (_state) {
-    case PRINTER_DISCONNECTED: return "未连接";
-    case PRINTER_CONNECTED:    return "已连接(初始化中)";
-    case PRINTER_READY:        return "就绪";
-    case PRINTER_BUSY:         return "打印中";
-    case PRINTER_ERROR:        return "错误";
+    case PRINTER_DISCONNECTED: return "Not connected";
+    case PRINTER_CONNECTED:    return "Connected (initializing)";
+    case PRINTER_READY:        return "Ready";
+    case PRINTER_BUSY:         return "Printing";
+    case PRINTER_ERROR:        return "Error";
   }
-  return "未知";
+  return "Unknown";
 }
 
 String UsbPrinter::getStatusText() const {
-  if (_state == PRINTER_DISCONNECTED) return "未连接";
-  if (_state == PRINTER_CONNECTED)    return "初始化中";
-  if (!_portStatusValid)              return "就绪（状态不可读）";
-  if (_portStatus & PS_PAPER_EMPTY)   return "缺纸";
-  if (!(_portStatus & PS_NOT_ERROR))  return "打印机报错";
-  if (!(_portStatus & PS_SELECTED))   return "离线 / 未选中";
-  if (_state == PRINTER_BUSY)         return "打印中";
-  return "就绪";
+  if (_state == PRINTER_DISCONNECTED) return "Not connected";
+  if (_state == PRINTER_CONNECTED)    return "Initializing";
+  if (!_portStatusValid)              return "Ready (status unreadable)";
+  if (_portStatus & PS_PAPER_EMPTY)   return "Out of paper";
+  if (!(_portStatus & PS_NOT_ERROR))  return "Printer error";
+  if (!(_portStatus & PS_SELECTED))   return "Offline / not selected";
+  if (_state == PRINTER_BUSY)         return "Printing";
+  return "Ready";
 }
 
 
@@ -1386,7 +1386,7 @@ int UsbPrinter::_controlTransferLocked(uint8_t bmRequestType, uint8_t bRequest,
     }
   }
   _releaseXfer(t);
-  if (rc < 0) _setLastError(String("控制传输 errno=") + String(rc));
+  if (rc < 0) _setLastError(String("Control transfer errno=") + String(rc));
   char diag[32];
   snprintf(diag, sizeof(diag), "ct:rc%d,len%u", rc, (unsigned)wLength);
   markIppDiag(diag);

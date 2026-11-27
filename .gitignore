@@ -9,6 +9,7 @@ build/
 *.d
 *.partitions
 *.csv
+.pio/
 *.nvs
 *.img
 

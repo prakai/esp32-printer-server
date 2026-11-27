@@ -26,9 +26,9 @@ bool AirPrintMdns::advertise(const char* hostName, uint16_t ippPort,
                                    ippTxt, sizeof(ippTxt) / sizeof(ippTxt[0]));
   const bool ippOk = (err == ESP_OK);
   if (!ippOk) {
-    Serial.printf("[mDNS] _ipp._tcp 注册失败: %s\n", esp_err_to_name(err));
+    Serial.printf("[mDNS] _ipp._tcp registration failed: %s\n", esp_err_to_name(err));
   } else {
-    Serial.printf("[mDNS] _ipp._tcp 已注册 :%u  rp=%s\n", (unsigned)ippPort, rp);
+    Serial.printf("[mDNS] _ipp._tcp registered :%u  rp=%s\n", (unsigned)ippPort, rp);
   }
 
   // ---- 2) _universal 子类型（AirPrint 免驱发现的关键）----
@@ -38,9 +38,9 @@ bool AirPrintMdns::advertise(const char* hostName, uint16_t ippPort,
   err = mdns_service_subtype_add_for_host(hostName, "_ipp", "_tcp", NULL,
                                          "_universal");
   if (err != ESP_OK) {
-    Serial.printf("[mDNS] _universal 子类型注册失败: %s\n", esp_err_to_name(err));
+    Serial.printf("[mDNS] _universal subtype registration failed: %s\n", esp_err_to_name(err));
   } else {
-    Serial.println("[mDNS] _universal 子类型已注册（AirPrint 免驱发现）");
+    Serial.println("[mDNS] _universal subtype registered (AirPrint driverless discovery)");
   }
 
   // _pdl-datastream._tcp（Raw 9100）由 .ino 的 setupMDNS() 注册。

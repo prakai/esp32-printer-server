@@ -31,16 +31,16 @@ void WiFiManager::begin() {
 
   // 從 NVS 讀取已儲存的認證
   if (_loadCredentials() && _ssid.length() > 0) {
-    Serial.printf("[WiFi] 嘗試連線到 '%s'...\n", _ssid.c_str());
+    Serial.printf("[WiFi] Trying to connect to '%s'...\n", _ssid.c_str());
     if (_connectStation()) {
-      Serial.printf("[WiFi] ✓ 已連線！IP: %s\n", getIP().c_str());
+      Serial.printf("[WiFi] ✓ Connected! IP: %s\n", getIP().c_str());
       _wasConnected = true;
       _linkEpoch    = 1;
       return;
     }
-    Serial.println("[WiFi] ✗ 連線失敗，切換到 AP 設定模式");
+    Serial.println("[WiFi] ✗ Connection failed, switching to AP setup mode");
   } else {
-    Serial.println("[WiFi] 尚未設定 WiFi，啟動 AP 設定模式");
+    Serial.println("[WiFi] WiFi not configured, starting AP setup mode");
   }
 
   _startAP();
@@ -56,7 +56,7 @@ void WiFiManager::_onLinkLost() {
   _retryMs      = WIFI_RETRY_MIN_MS;
   _lastRetryMs  = millis();
   _disconnectCount++;
-  Serial.printf("[WiFi] ✗ 連線中斷（第 %u 次），%lus 後開始重連\n",
+  Serial.printf("[WiFi] ✗ Connection lost (#%u), reconnecting in %lus\n",
                 (unsigned)_disconnectCount, (unsigned long)(WIFI_RETRY_MIN_MS / 1000));
 }
 
@@ -74,7 +74,7 @@ void WiFiManager::_onLinkRegained() {
     _fallbackAp = false;
     if (_apIsUp()) _apOffAtMs = millis() + (_apHasClients() ? WIFI_AP_LINGER_MS : 1);
   }
-  Serial.printf("[WiFi] ✓ 已重新連線，IP: %s（第 %u 次重連，本次握手輪次 %u）\n",
+  Serial.printf("[WiFi] ✓ Reconnected, IP: %s (reconnect #%u, handshake round %u)\n",
                 WiFi.localIP().toString().c_str(),
                 (unsigned)_reconnectCount, (unsigned)_linkEpoch);
 }
@@ -117,10 +117,10 @@ void WiFiManager::_startFallbackAp() {
   WiFi.softAP(AP_SSID, AP_PASSWORD);
   _applyStationTuning();
   Serial.println();
-  Serial.println("[WiFi] ⚠ 長時間無法連上原有網路，已開啟後備配置 AP");
-  Serial.printf("[WiFi]   SSID: %s  密碼: %s\n", AP_SSID, AP_PASSWORD);
-  Serial.printf("[WiFi]   管理頁: http://%s\n", WiFi.softAPIP().toString().c_str());
-  Serial.println("[WiFi]   請連上該熱點重新配置；同時設備仍在背景嘗試連回原網路。");
+  Serial.println("[WiFi] ⚠ Cannot reach the original network for a long time, fallback config AP enabled");
+  Serial.printf("[WiFi]   SSID: %s  Password: %s\n", AP_SSID, AP_PASSWORD);
+  Serial.printf("[WiFi]   Admin page: http://%s\n", WiFi.softAPIP().toString().c_str());
+  Serial.println("[WiFi]   Connect to this hotspot to reconfigure; the device keeps trying to rejoin the original network in the background.");
 }
 
 // 扫描结果拼 JSON 时 SSID 必须转义：含 " 或 \ 的 SSID 会产出非法 JSON，
@@ -166,21 +166,21 @@ void WiFiManager::task() {
 
         if (_failStreak < WIFI_REASSOC_AFTER) {
           // 第一級：讓驅動自己重連，最快， credential 不用重來
-          Serial.printf("[WiFi] 離線 %lus → 嘗試重連（第 %u 次）\n",
+          Serial.printf("[WiFi] Offline %lus -> trying reconnect (#%u)\n",
                         down / 1000, (unsigned)_reconnectCount);
           WiFi.reconnect();
         } else if (_failStreak < WIFI_DRIVER_RESET_AFTER || _fallbackAp) {
           // 第二級：完整重新關聯（重新走 auth / assoc / DHCP）
           // 后备热点开着时不做第三级：WiFi.mode(WIFI_OFF) 会连热点一起关掉，
           // 重开后手机也得重连（issue #1：换 WiFi 时 192.168.4.1 ping 不通）。
-          Serial.printf("[WiFi] 離線 %lus → 重新關聯（第 %u 次）\n",
+          Serial.printf("[WiFi] Offline %lus -> re-associating (#%u)\n",
                         down / 1000, (unsigned)_reconnectCount);
           WiFi.disconnect(false);
           WiFi.begin(_ssid.c_str(), _password.c_str());
         } else {
           // 第三級：整個 WiFi 驅動復位。某些路由器在客戶端長期重連失敗後
           // 會把它拉黑一小段時間，只有重啟驅動才能跳出這個狀態。
-          Serial.printf("[WiFi] 離線 %lus → 復位 WiFi 驅動（第 %u 次）\n",
+          Serial.printf("[WiFi] Offline %lus -> resetting WiFi driver (#%u)\n",
                         down / 1000, (unsigned)_reconnectCount);
           // 注意：WiFi.mode(WIFI_OFF) 会把 softAP 一起停掉。如果后备 AP
           // 开着（用户正连着它改 WiFi），复位后必须立刻补开，否则设备
@@ -219,7 +219,7 @@ void WiFiManager::task() {
     _apRetryMs = millis();
     _pendSsid = _ssid;
     _pendPass = _password;
-    Serial.printf("[WiFi] 配网模式下后台试连已保存的 '%s'\n", _ssid.c_str());
+    Serial.printf("[WiFi] Setup mode: background-trying saved network '%s'\n", _ssid.c_str());
     _startConnect(true);
   }
 
@@ -234,7 +234,7 @@ void WiFiManager::task() {
   if (_apOffAtMs && (long)(millis() - _apOffAtMs) >= 0) {
     _apOffAtMs = 0;
     if (_mode == WSTATE_STATION && isConnected() && _apIsUp()) {
-      Serial.println("[WiFi] 已连上路由器，关闭配网热点");
+      Serial.println("[WiFi] Connected to router, closing setup hotspot");
       WiFi.softAPdisconnect(true);   // 只关 AP，STA 保留
       _applyStationTuning();
     }
@@ -269,13 +269,13 @@ void WiFiManager::_scanTask() {
       _scanInProgress  = false;
       _scanErr         = false;
       _scanSeq++;
-      Serial.printf("[WiFi] ✓ 扫描完成，发现 %d 个网络\n", n);
+      Serial.printf("[WiFi] ✓ Scan complete, found %d network(s)\n", n);
     } else if (n == WIFI_SCAN_FAILED) {
       WiFi.scanDelete();
       _scanInProgress = false;
       _scanErr        = true;
       _scanSeq++;                                  // 让前端结束等待
-      Serial.println("[WiFi] ✗ 扫描失败");
+      Serial.println("[WiFi] ✗ Scan failed");
     }
     return;
   }
@@ -285,7 +285,7 @@ void WiFiManager::_scanTask() {
     _scanWanted = false;
     _scanErr    = true;
     _scanSeq++;
-    Serial.println("[WiFi] ✗ 扫描一直无法启动，放弃");
+    Serial.println("[WiFi] ✗ Scan cannot start, giving up");
     return;
   }
   if (_connActive || _connQueued) return;          // 正在连接：驱动会拒绝扫描
@@ -316,11 +316,11 @@ bool WiFiManager::_startScanAsync() {
   uint32_t dwell = _apIsUp() ? WIFI_SCAN_DWELL_AP_MS : WIFI_SCAN_DWELL_STA_MS;
   // 驱动在 STA 正在连接时会拒绝扫描（ESP_ERR_WIFI_STATE）：必须检查返回值。
   if (WiFi.scanNetworks(true, false, false, dwell) != WIFI_SCAN_RUNNING) {
-    Serial.println("[WiFi] 扫描启动失败（可能 STA 正在连接），稍后重试");
+    Serial.println("[WiFi] Scan failed to start (STA may be connecting), will retry");
     return false;
   }
   _scanInProgress = true;
-  Serial.println("[WiFi] 后台扫描已启动...");
+  Serial.println("[WiFi] Background scan started...");
   return true;
 }
 
@@ -352,7 +352,7 @@ void WiFiManager::_startConnect(bool background) {
     WiFi.scanDelete();
     _scanInProgress = false;
   }
-  if (!background) Serial.printf("[WiFi] 尝试连接 '%s'（热点保持开启）...\n", _pendSsid.c_str());
+  if (!background) Serial.printf("[WiFi] Trying to connect to '%s' (hotspot stays on)...\n", _pendSsid.c_str());
   // 热点在就保持 AP_STA，绝不在这里关热点
   WiFi.mode(_apIsUp() ? WIFI_AP_STA : WIFI_STA);
   WiFi.setHostname(_hostname.c_str());
@@ -380,7 +380,7 @@ void WiFiManager::_pollConnect() {
     _fallbackAp   = false;
     _linkEpoch++;
     if (!_connBackground) _connState = CONN_OK;
-    Serial.printf("[WiFi] ✓ 已連線 '%s'！IP: %s\n", _ssid.c_str(), getStaIP().c_str());
+    Serial.printf("[WiFi] ✓ Connected '%s'! IP: %s\n", _ssid.c_str(), getStaIP().c_str());
     if (_apIsUp()) {
       // 有人连着热点（正在配网的手机）就多留一会儿，让页面拿到新 IP；否则立即关
       _apOffAtMs = millis() + (_apHasClients() ? WIFI_AP_LINGER_MS : 1);
@@ -400,7 +400,7 @@ void WiFiManager::_pollConnect() {
   WiFi.disconnect(false);
   if (!_connBackground) {
     _connState = CONN_FAIL;
-    Serial.printf("[WiFi] ✗ 连接 '%s' 失败（status=%d），保留原配置\n", _pendSsid.c_str(), (int)st);
+    Serial.printf("[WiFi] ✗ Connection to '%s' failed (status=%d), keeping previous config\n", _pendSsid.c_str(), (int)st);
   }
   if (_mode == WSTATE_STATION && _ssid.length()) {
     // 原来在用的网络还在：回到正常重连流程
@@ -416,7 +416,7 @@ void WiFiManager::clearCredentials() {
   _prefs.end();
   _ssid = "";
   _password = "";
-  Serial.println("[WiFi] 已清除保存的 WiFi 认证");
+  Serial.println("[WiFi] Saved WiFi credentials cleared");
 }
 
 String WiFiManager::getIP() const {
@@ -452,7 +452,7 @@ void WiFiManager::_saveCredentials() {
   _prefs.putString(NVS_KEY_PASS, _password);
   _prefs.putString(NVS_KEY_HOSTNAME, _hostname);
   _prefs.end();
-  Serial.println("[WiFi] 認證已儲存到 NVS");
+  Serial.println("[WiFi] Credentials saved to NVS");
 }
 
 bool WiFiManager::_connectStation() {
@@ -483,8 +483,8 @@ void WiFiManager::_startAP() {
   WiFi.softAP(AP_SSID, AP_PASSWORD);
   _mode = WSTATE_AP_SETUP;
 
-  Serial.printf("[WiFi] AP 模式已啟動\n");
+  Serial.printf("[WiFi] AP mode started\n");
   Serial.printf("[WiFi] SSID: %s\n", AP_SSID);
-  Serial.printf("[WiFi] 密碼: %s\n", AP_PASSWORD);
-  Serial.printf("[WiFi] 設定頁面: http://%s\n", WiFi.softAPIP().toString().c_str());
+  Serial.printf("[WiFi] Password: %s\n", AP_PASSWORD);
+  Serial.printf("[WiFi] Setup page: http://%s\n", WiFi.softAPIP().toString().c_str());
 }

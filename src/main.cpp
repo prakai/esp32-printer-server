@@ -22,6 +22,7 @@
 //        所以 GDI/主机型打印机同样可用。
 // ============================================================
 
+#include <Arduino.h>
 #include <WiFi.h>
 #include <ESPmDNS.h>
 #include <ArduinoOTA.h>
@@ -39,6 +40,9 @@
 #include "ipp_server.h"
 #include "airprint_mdns.h"
 #include "usbip_server.h"
+#include "features.h"
+
+Features g_feat;
 
 // --- 全局对象 ---
 UsbPrinter   usbPrinter;
@@ -76,7 +80,7 @@ static bool wdtArmed    = false;
 static uint32_t lastLinkEpoch = 0;
 
 void usbHostTask(void* param) {
-  Serial.println("[Task] USB Host 任务已启动");
+  Serial.println("[Task] USB Host task started");
   while (true) {
     usbPrinter.task();
     vTaskDelay(pdMS_TO_TICKS(1));   // task() 内部已有 5ms 节奏，这里只做让出
@@ -89,7 +93,7 @@ void usbHostTask(void* param) {
 // 而 Windows 打印后台还在不停重试，板子等于被永久锁死。
 // 现在就算 USB 侧卡住，管理界面依旧可用，用户能自己看到状态并处理。
 void printTask(void* param) {
-  Serial.println("[Task] 打印服务任务已启动（core " + String(PRINT_TASK_CORE) + "）");
+  Serial.println("[Task] Print service task started (core " + String(PRINT_TASK_CORE) + ")");
   bool subscribed = false;
   while (true) {
     // ⚠️ v2.6.6：OTA 期间**不能挂起本任务**。
@@ -121,7 +125,7 @@ void printTask(void* param) {
 // 随后那台 Linux 上的 CUPS 就能用完整驱动库 + Ghostscript 驱动它。
 // 注意：USB/IP 接管期间我们的常驻 IN 回读流会被停掉（两边不能抢 Bulk IN 端点）。
 void usbipTask(void* param) {
-  Serial.println("[Task] USB/IP 服务任务已启动");
+  Serial.println("[Task] USB/IP service task started");
   while (true) {
     usbipSvr.task();
     vTaskDelay(pdMS_TO_TICKS(10));
@@ -132,7 +136,7 @@ void usbipTask(void* param) {
 // 独立 TCP 任务监听 631 端口：自己解析 HTTP + IPP（Arduino WebServer 无法
 // 区分 IPP 的"属性段"和"文件数据段"，也没法把几十 MB 的作业流式转出去）。
 void ippTask(void* param) {
-  Serial.println("[Task] IPP/AirPrint 服务任务已启动");
+  Serial.println("[Task] IPP/AirPrint service task started");
   while (true) {
     ippSvr.task();
     vTaskDelay(pdMS_TO_TICKS(5));
@@ -141,17 +145,19 @@ void ippTask(void* param) {
 
 // --- mDNS ---
 void setupMDNS() {
-  if (mdnsStarted) return;
+  if (mdnsStarted || !g_feat.mdns) return;
+  const String hn = wifiMgr.getHostname();   // user-set server name
+  const char* host = hn.c_str();
 
-  if (!MDNS.begin(MDNS_HOSTNAME)) {
-    Serial.println("[mDNS] 启动失败");
+  if (!MDNS.begin(host)) {
+    Serial.println("[mDNS] start failed");
     return;
   }
 
   // 打印服务（Raw Socket / AppSocket / JetDirect）
   MDNS.addService("pdl-datastream", "tcp", RAW_SOCKET_PORT);
   MDNS.addServiceTxt("pdl-datastream", "tcp", "pdl", "application/octet-stream");
-  MDNS.addServiceTxt("pdl-datastream", "tcp", "ty", PRINTER_NAME);
+  MDNS.addServiceTxt("pdl-datastream", "tcp", "ty", host);
 
   // 通用打印机服务，方便部分系统发现
   MDNS.addService("printer", "tcp", RAW_SOCKET_PORT);
@@ -166,29 +172,29 @@ void setupMDNS() {
   // 没有这个子类型，iOS/macOS 会把它当普通 IPP 打印机，客户端还得装驱动。
   {
     char adminUri[96];
-    snprintf(adminUri, sizeof(adminUri), "http://%s.local:%d", MDNS_HOSTNAME,
+    snprintf(adminUri, sizeof(adminUri), "http://%s.local:%d", host,
              WEB_SERVER_PORT);
     const char* model = "ESP32-USB-PrintServer";
     markBootStage("mdns-airprint", __LINE__);
-    if (AirPrintMdns::advertise(MDNS_HOSTNAME, ippSvr.getPort(),
-                               PRINTER_NAME, model, adminUri, WEB_SERVER_PORT)) {
+    if (g_feat.ipp && AirPrintMdns::advertise(host, ippSvr.getPort(),
+                               host, model, adminUri, WEB_SERVER_PORT)) {
       Serial.printf("[mDNS]   AirPrint: ipp://%s.local:%d/ipp/print\n",
-                    MDNS_HOSTNAME, ippSvr.getPort());
+                    host, ippSvr.getPort());
     }
     markBootStage("mdns-done", __LINE__);
   }
 
   mdnsStarted = true;
-  Serial.printf("[mDNS] 已注册 %s.local\n", MDNS_HOSTNAME);
-  Serial.printf("[mDNS]   打印: socket://%s.local:%d\n", MDNS_HOSTNAME, RAW_SOCKET_PORT);
-  Serial.printf("[mDNS]   管理: http://%s.local\n", MDNS_HOSTNAME);
+  Serial.printf("[mDNS] registered %s.local\n", host);
+  Serial.printf("[mDNS]   Print: socket://%s.local:%d\n", host, RAW_SOCKET_PORT);
+  Serial.printf("[mDNS]   Admin: http://%s.local\n", host);
 }
 
 // --- OTA ---
 void setupOTA() {
-  if (otaStarted) return;
+  if (otaStarted || !g_feat.ota) return;
 
-  ArduinoOTA.setHostname(OTA_HOSTNAME);
+  ArduinoOTA.setHostname(wifiMgr.getHostname().c_str());
   ArduinoOTA.setPort(OTA_PORT);
 
   if (strlen(OTA_PASSWORD) > 0) {
@@ -196,12 +202,12 @@ void setupOTA() {
   }
 
   ArduinoOTA.onStart([]() {
-    String type = (ArduinoOTA.getCommand() == U_FLASH) ? "固件" : "文件系统";
-    Serial.printf("[OTA] 开始更新 %s\n", type.c_str());
+    String type = (ArduinoOTA.getCommand() == U_FLASH) ? "firmware" : "filesystem";
+    Serial.printf("[OTA] Update started: %s\n", type.c_str());
   });
 
   ArduinoOTA.onEnd([]() {
-    Serial.println("\n[OTA] 更新完成，即将重启");
+    Serial.println("\n[OTA] Update complete, rebooting");
   });
 
   ArduinoOTA.onProgress([](unsigned int progress, unsigned int total) {
@@ -209,24 +215,24 @@ void setupOTA() {
     int pct = (progress * 100) / total;
     if (pct != last && pct % 10 == 0) {
       last = pct;
-      Serial.printf("[OTA] 进度: %d%%\n", pct);
+      Serial.printf("[OTA] Progress: %d%%\n", pct);
     }
   });
 
   ArduinoOTA.onError([](ota_error_t error) {
-    Serial.printf("[OTA] 错误 [%u]: ", error);
-    if      (error == OTA_AUTH_ERROR)    Serial.println("认证失败");
-    else if (error == OTA_BEGIN_ERROR)   Serial.println("启动失败（分区表不支持 OTA？）");
-    else if (error == OTA_CONNECT_ERROR) Serial.println("连接失败");
-    else if (error == OTA_RECEIVE_ERROR) Serial.println("接收失败");
-    else if (error == OTA_END_ERROR)     Serial.println("结束失败");
+    Serial.printf("[OTA] Error [%u]: ", error);
+    if      (error == OTA_AUTH_ERROR)    Serial.println("Auth failed");
+    else if (error == OTA_BEGIN_ERROR)   Serial.println("Begin failed (partition table does not support OTA?)");
+    else if (error == OTA_CONNECT_ERROR) Serial.println("Connect failed");
+    else if (error == OTA_RECEIVE_ERROR) Serial.println("Receive failed");
+    else if (error == OTA_END_ERROR)     Serial.println("End failed");
   });
 
   ArduinoOTA.begin();
   otaStarted = true;
-  Serial.printf("[OTA] 已启用，端口 %d，主机名 %s\n", OTA_PORT, OTA_HOSTNAME);
+  Serial.printf("[OTA] Enabled, port %d, hostname %s\n", OTA_PORT, wifiMgr.getHostname().c_str());
   if (strlen(OTA_PASSWORD) == 0) {
-    Serial.println("[OTA] 警告：未设置密码，局域网内任何人都能刷机");
+    Serial.println("[OTA] WARNING: no password set, anyone on the LAN can flash the firmware");
   }
 }
 
@@ -269,11 +275,12 @@ void setup() {
   }
   markStage("boot", __LINE__);
   markBootStage("boot", __LINE__);
+  featuresLoad();
 
   Serial.println();
   Serial.println("========================================");
-  Serial.printf("  ESP32-S3 WiFi 打印服务器 v%s\n", FW_VERSION);
-  Serial.println("  打印协议: Raw Socket (AppSocket/JetDirect)");
+  Serial.printf("  ESP32-S3 WiFi Print Server v%s\n", FW_VERSION);
+  Serial.println("  Print protocol: Raw Socket (AppSocket/JetDirect)");
   Serial.println("========================================");
   Serial.println();
 
@@ -286,19 +293,19 @@ void setup() {
   Serial.println();
 
   // 1. USB Host
-  Serial.println("=== 初始化 USB Host ===");
+  Serial.println("=== Initializing USB Host ===");
   if (usbPrinter.begin()) {
     xTaskCreatePinnedToCore(
       usbHostTask, "usb_host", USB_HOST_TASK_STACK_SIZE, NULL,
       USB_HOST_TASK_PRIORITY, &usbTaskHandle, 1
     );
   } else {
-    Serial.println("[USB] 初始化失败，请检查接线");
+    Serial.println("[USB] Init failed, check wiring");
   }
   Serial.println();
 
   // 2. WiFi
-  Serial.println("=== 初始化 WiFi ===");
+  Serial.println("=== Initializing WiFi ===");
   wifiMgr.begin();
   Serial.println();
 
@@ -309,12 +316,12 @@ void setup() {
   }
 
   // 4. 打印服务器
-  Serial.println("=== 初始化打印服务器 ===");
+  Serial.println("=== Initializing print server ===");
   printSvr.begin();
   Serial.println();
 
   // 5. Web 管理界面
-  Serial.println("=== 初始化 Web 管理界面 ===");
+  Serial.println("=== Initializing Web admin UI ===");
   webUI.begin();
   Serial.println();
 
@@ -329,17 +336,17 @@ void setup() {
     esp_task_wdt_add(NULL);
     wdtArmed = true;
   } else {
-    Serial.printf("[SYS] 看门狗初始化失败: %s（不影响使用）\n", esp_err_to_name(e));
+    Serial.printf("[SYS] Watchdog init failed: %s (not critical)\n", esp_err_to_name(e));
   }
 
   Serial.println("========================================");
-  Serial.println("  系统就绪");
+  Serial.println("  System ready");
   if (wifiMgr.isConnected()) {
-    Serial.printf("  打印地址: socket://%s:%d\n", wifiMgr.getIP().c_str(), RAW_SOCKET_PORT);
-    Serial.printf("  管理界面: http://%s.local  (http://%s)\n",
-                  MDNS_HOSTNAME, wifiMgr.getIP().c_str());
+    Serial.printf("  Print address: socket://%s:%d\n", wifiMgr.getIP().c_str(), RAW_SOCKET_PORT);
+    Serial.printf("  Admin UI: http://%s.local  (http://%s)\n",
+                  wifiMgr.getHostname().c_str(), wifiMgr.getIP().c_str());
   } else {
-    Serial.printf("  请连接 WiFi '%s' 后访问 http://%s\n", AP_SSID, wifiMgr.getIP().c_str());
+    Serial.printf("  Connect to WiFi '%s' then open http://%s\n", AP_SSID, wifiMgr.getIP().c_str());
   }
   Serial.println("========================================");
 
@@ -352,26 +359,26 @@ void setup() {
     PRINT_TASK_PRIORITY, &printTaskHandle, PRINT_TASK_CORE
   );
 
-  Serial.println("[SYS] 打印任务已启动 core " + String(PRINT_TASK_CORE));
+  Serial.println("[SYS] Print task started on core " + String(PRINT_TASK_CORE));
 
   // 8. IPP / AirPrint 服务（v2.7.0）—— 独立 631 端口，手机免驱打印用
   markBootStage("ipp-listen", __LINE__);
-  if (ippSvr.begin()) {
+  if (g_feat.ipp && ippSvr.begin()) {
     markBootStage("ipp-task", __LINE__);
     // 栈给足：IPP 的 HTTP 解析在栈上有 1KB + 2KB 两个缓冲，
     // 再加 lwIP 调用链，8KB 偏紧（曾疑似因此启动即崩）。
     xTaskCreatePinnedToCore(
       ippTask, "ipp_svr", 16384, NULL, 2, NULL, 0
     );
-    Serial.printf("[SYS] IPP/AirPrint 服务已启动 :%u\n", ippSvr.getPort());
+    Serial.printf("[SYS] IPP/AirPrint service started :%u\n", ippSvr.getPort());
   }
   // 9. USB/IP 服务（v2.8.0）—— 供远端 Linux 的 CUPS 接管这台打印机
   markBootStage("usbip-listen", __LINE__);
-  if (usbipSvr.begin(USBIP_PORT)) {
+  if (g_feat.usbip && usbipSvr.begin(USBIP_PORT)) {
     xTaskCreatePinnedToCore(
       usbipTask, "usbip_svr", 8192, NULL, 2, NULL, 0
     );
-    Serial.printf("[SYS] USB/IP 服务已启动 :%u\n", usbipSvr.getPort());
+    Serial.printf("[SYS] USB/IP service started :%u\n", usbipSvr.getPort());
   }
   markBootStage("boot-done", __LINE__);
 }
@@ -400,7 +407,7 @@ void loop() {
     uint32_t prev = lastLinkEpoch;
     lastLinkEpoch = wifiMgr.getLinkEpoch();
     if (prev != 0) {                       // 0 = 还没跑过 setup 里的初始化
-      Serial.println("[SYS] 检测到 WiFi 链路重建，正在恢复 mDNS 与打印端口…");
+      Serial.println("[SYS] WiFi link re-established, restoring mDNS and print port...");
       MDNS.end();
       mdnsStarted = false;
       setupMDNS();
@@ -438,11 +445,11 @@ void loop() {
   if (ESP.getFreeHeap() < (size_t)HEAP_GUARD_MIN_KB * 1024) {
     if (lowHeapSince == 0) {
       lowHeapSince = millis();
-      Serial.printf("[SYS] 警告：可用内存低于 %uKB（%u 字节）\n",
+      Serial.printf("[SYS] WARNING: free heap below %uKB (%u bytes)\n",
                     (unsigned)HEAP_GUARD_MIN_KB, (unsigned)ESP.getFreeHeap());
     } else if (millis() - lowHeapSince > (unsigned long)HEAP_GUARD_HOLD_MS &&
                !printSvr.getCurrentJob().active) {
-      Serial.printf("[SYS] 内存持续过低超过 %lus，自动重启以避免耗尽卡死\n",
+      Serial.printf("[SYS] Free heap low for over %lus, rebooting automatically to avoid a hang\n",
                     (unsigned long)(HEAP_GUARD_HOLD_MS / 1000));
       delay(200);
       ESP.restart();

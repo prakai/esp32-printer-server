@@ -202,7 +202,7 @@ String IppServer::_localIp() const {
 bool IppServer::begin() {
   _listenFd = socket(AF_INET, SOCK_STREAM, 0);
   if (_listenFd < 0) {
-    Serial.println("[IPP] socket 创建失败");
+    Serial.println("[IPP] socket creation failed");
     return false;
   }
   int yes = 1;
@@ -214,19 +214,19 @@ bool IppServer::begin() {
   addr.sin_addr.s_addr = htonl(INADDR_ANY);
   addr.sin_port = htons(_port);
   if (bind(_listenFd, (struct sockaddr*)&addr, sizeof(addr)) < 0) {
-    Serial.printf("[IPP] 绑定 %u 端口失败\n", (unsigned)_port);
+    Serial.printf("[IPP] failed to bind port %u\n", (unsigned)_port);
     close(_listenFd);
     _listenFd = -1;
     return false;
   }
   if (listen(_listenFd, 4) < 0) {
-    Serial.println("[IPP] listen 失败");
+    Serial.println("[IPP] listen failed");
     close(_listenFd);
     _listenFd = -1;
     return false;
   }
   fcntl(_listenFd, F_SETFL, fcntl(_listenFd, F_GETFL, 0) | O_NONBLOCK);
-  Serial.printf("[IPP] IPP/AirPrint 服务已启动 :%u  %s\n", (unsigned)_port,
+  Serial.printf("[IPP] IPP/AirPrint service started :%u  %s\n", (unsigned)_port,
                 getPrinterUri().c_str());
   return true;
 }
@@ -595,7 +595,7 @@ bool IppServer::_handlePrintJob(int fd, uint32_t reqId, const char* contentType,
   _jobState    = IPP_JOB_PROCESSING;
   _jobBytes    = 0;
   _jobStartMs  = millis();
-  Serial.printf("[IPP] 开始作业 job-id=%d len=%u\n", (int)_jobId, (unsigned)contentLength);
+  Serial.printf("[IPP] Job started job-id=%d len=%u\n", (int)_jobId, (unsigned)contentLength);
 
   markStage("ipp-streaming", __LINE__);
   { char d[48]; snprintf(d,sizeof(d),"cl=%u hb=%u",(unsigned)contentLength,(unsigned)headerBlob.length()); markIppDiag(d); }
@@ -607,7 +607,7 @@ bool IppServer::_handlePrintJob(int fd, uint32_t reqId, const char* contentType,
   if (written > 0) _jobsAccepted++; else _jobsFailed++;
   _jobActive = false;
   _printSvr.endExternalJob(written > 0, (size_t)written);
-  Serial.printf("[IPP] 作业 job-id=%d 结束，转发 %d 字节，状态=%d\n",
+  Serial.printf("[IPP] Job job-id=%d finished, forwarded %d bytes, state=%d\n",
                 (int)_jobId, written, (int)_jobState);
 
   String body;

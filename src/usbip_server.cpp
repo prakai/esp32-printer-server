@@ -61,7 +61,7 @@ static inline uint32_t get32(const uint8_t* p) {
 bool UsbIpServer::begin(uint16_t port) {
   _port = port;
   _listenFd = socket(AF_INET, SOCK_STREAM, 0);
-  if (_listenFd < 0) { Serial.println("[USBIP] socket 失败"); return false; }
+  if (_listenFd < 0) { Serial.println("[USBIP] socket failed"); return false; }
   int yes = 1;
   setsockopt(_listenFd, SOL_SOCKET, SO_REUSEADDR, &yes, sizeof(yes));
 
@@ -71,17 +71,17 @@ bool UsbIpServer::begin(uint16_t port) {
   addr.sin_addr.s_addr = htonl(INADDR_ANY);
   addr.sin_port = htons(_port);
   if (bind(_listenFd, (struct sockaddr*)&addr, sizeof(addr)) < 0) {
-    Serial.printf("[USBIP] 绑定 %u 端口失败\n", (unsigned)_port);
+    Serial.printf("[USBIP] failed to bind port %u\n", (unsigned)_port);
     close(_listenFd); _listenFd = -1;
     return false;
   }
   if (listen(_listenFd, 2) < 0) {
-    Serial.println("[USBIP] listen 失败");
+    Serial.println("[USBIP] listen failed");
     close(_listenFd); _listenFd = -1;
     return false;
   }
   fcntl(_listenFd, F_SETFL, fcntl(_listenFd, F_GETFL, 0) | O_NONBLOCK);
-  Serial.printf("[USBIP] USB/IP 服务已启动 :%u（USB/IP 实验路径，待端到端验证）\n", (unsigned)_port);
+  Serial.printf("[USBIP] USB/IP service started :%u (experimental USB/IP path, end-to-end not yet verified)\n", (unsigned)_port);
   return true;
 }
 
@@ -112,7 +112,7 @@ bool UsbIpServer::_acceptClient() {
   _attached = false;
   char ip[16] = {0};
   strncpy(ip, inet_ntoa(peer.sin_addr), sizeof(ip) - 1);
-  Serial.printf("[USBIP] 客户端接入 %s\n", ip);
+  Serial.printf("[USBIP] Client connected %s\n", ip);
   return true;
 }
 
@@ -122,7 +122,7 @@ void UsbIpServer::_closeClient() {
     // 把 Bulk IN 端点还给打印机（恢复常驻回读流）
     _printer.setInStreamSuspended(false);
     _attached = false;
-    Serial.println("[USBIP] 客户端断开，USB 交还给打印服务");
+    Serial.println("[USBIP] Client disconnected, USB returned to print service");
   }
 }
 
@@ -214,7 +214,7 @@ void UsbIpServer::_handleOperation() {
   (void)status;
 
   if (version != USBIP_VERSION) {
-    Serial.printf("[USBIP] 版本不匹配：0x%04X（期望 0x%04X）\n", version, USBIP_VERSION);
+    Serial.printf("[USBIP] Version mismatch: 0x%04X (expected 0x%04X)\n", version, USBIP_VERSION);
     uint8_t rep[8];
     put16(&rep[0], USBIP_VERSION);
     put16(&rep[2], OP_REP_DEVLIST);
@@ -251,11 +251,11 @@ void UsbIpServer::_handleOperation() {
     }
     if (canExport) {
       _attached = true;
-      Serial.println("[USBIP] 设备已导出，进入 URB 模式（待端到端验证）");
+      Serial.println("[USBIP] Device exported, entering URB mode (end-to-end not yet verified)");
     }
     return;
   }
-  Serial.printf("[USBIP] 未知操作 0x%04X\n", command);
+  Serial.printf("[USBIP] Unknown command 0x%04X\n", command);
   _closeClient();
 }
 

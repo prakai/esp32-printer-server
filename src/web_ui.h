@@ -51,6 +51,9 @@ private:
   void _handleTestPage();
   void _handleOta();        // 上传结束后回调
   void _handleOtaUpload();  // 上传过程中流式写 flash
+  void _handleOtaUrl();     // download firmware from an https:// URL
+  void _handleSettings();   // server name + feature switches
+  bool _wifiWebAllowed();
   void _handleDebug();      // 读取 RTC 崩溃日志
   void _handleNotFound();
 

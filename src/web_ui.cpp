@@ -1,6 +1,13 @@
 #include "web_ui.h"
 #include "crashlog.h"
 #include "esp_task_wdt.h"
+#include "features.h"
+#include <HTTPUpdate.h>
+#include <NetworkClientSecure.h>
+
+// IDF's default root-CA bundle, already linked into the Arduino libs (CONFIG_MBEDTLS_CERTIFICATE_BUNDLE)
+extern const uint8_t x509_crt_bundle_start[] asm("_binary_x509_crt_bundle_start");
+extern const uint8_t x509_crt_bundle_end[]   asm("_binary_x509_crt_bundle_end");
 
 // 任务句柄与 OTA 总开关（定义在 .ino 里）。
 //
@@ -185,11 +192,13 @@ void WebUI::begin() {
   _server.on("/api/ota",              HTTP_POST,
              [this]() { _handleOta(); },
              [this]() { _handleOtaUpload(); });
+  _server.on("/api/ota/url",          HTTP_POST, [this]() { _handleOtaUrl(); });
+  _server.on("/api/settings",         HTTP_POST, [this]() { _handleSettings(); });
   _server.on("/api/debug",            HTTP_GET,  [this]() { _handleDebug(); });
   _server.onNotFound([this]() { _handleNotFound(); });
 
   _server.begin();
-  Serial.printf("[Web] 管理界面已启动 :%d（写操作需登录）\n", WEB_SERVER_PORT);
+  Serial.printf("[Web] Admin UI started on :%d (changes require login)\n", WEB_SERVER_PORT);
 }
 
 void WebUI::task() {
@@ -294,14 +303,14 @@ void WebUI::_handleChangePass() {
   if (!_sameOrigin()) { _server.send(403, "application/json", "{\"success\":false,\"error\":\"cross-origin\"}"); return; }
   String tok = _reqToken();
   if (!_auth.validate(tok)) {
-    _server.send(401, "application/json", "{\"success\":false,\"error\":\"请先登录\"}");
+    _server.send(401, "application/json", "{\"success\":false,\"error\":\"Please log in first\"}");
     return;
   }
   String op = _server.arg("oldpass");
   String np = _server.arg("newpass");
   String err;
   if (_server.arg("newpass2") != np) {
-    _server.send(400, "application/json; charset=utf-8", "{\"success\":false,\"error\":\"两次输入的新密码不一致\"}");
+    _server.send(400, "application/json; charset=utf-8", "{\"success\":false,\"error\":\"The two new passwords do not match\"}");
     return;
   }
   if (!_auth.changePassword(op, np, err)) {
@@ -324,7 +333,9 @@ void WebUI::_handleFactoryReset() {
   delay(300);
   _wifi.clearCredentials();
   _auth.clearPassword();
-  Serial.println("[SYS] 恢复出厂设置，即将重启");
+  featuresSave(Features());     // all features back on
+  serverNameSave(MDNS_HOSTNAME);
+  Serial.println("[SYS] Factory reset, restarting");
   ESP.restart();
 }
 
@@ -435,6 +446,30 @@ void WebUI::_handleStatus() {
   j += "\"freePsram\":" + String(ESP.getFreePsram()) + ",";
   j += "\"fw\":\"" + String(FW_VERSION) + "\"},";
 
+  j += "\"name\":\"" + _jsonEscape(_wifi.getHostname()) + "\",";
+  j += "\"features\":{";
+  j += "\"mdns\":" + String(g_feat.mdns ? "true" : "false") + ",";
+  j += "\"wifiweb\":" + String(g_feat.wifiweb ? "true" : "false") + ",";
+  j += "\"ota\":" + String(g_feat.ota ? "true" : "false") + ",";
+  j += "\"ipp\":" + String(g_feat.ipp ? "true" : "false") + ",";
+  j += "\"usbip\":" + String(g_feat.usbip ? "true" : "false") + ",";
+  j += "\"history\":" + String(g_feat.history ? "true" : "false") + "},";
+
+  // newest first: [endUptimeS, client, proto, bytes, durationMs, ok]
+  j += "\"history\":[";
+  if (g_feat.history) {
+    static JobRecord hist[PrintServer::HISTORY_LEN];   // static: keep 1 KB off the loop stack
+    size_t n = _printSvr.getHistory(hist, PrintServer::HISTORY_LEN);
+    for (size_t i = 0; i < n; i++) {
+      const JobRecord& r = hist[i];
+      if (i) j += ",";
+      j += "[" + String(r.endUptimeS) + ",\"" + _jsonEscape(String(r.client)) + "\",\"" +
+           String(r.proto) + "\"," + String(r.bytes) + "," + String(r.durationMs) + "," +
+           (r.ok ? "true" : "false") + "]";
+    }
+  }
+  j += "],";
+
   j += "\"ops\":{";
   j += "\"testpage\":" + String((int)_printSvr.testPageState()) + ",";
   j += "\"testpageMsg\":\"" + _jsonEscape(_printSvr.testPageMsg()) + "\",";
@@ -448,6 +483,7 @@ void WebUI::_handleStatus() {
 void WebUI::_handleWifiScan() {
   // 配网场景（出厂默认密码）也必须能扫描，否则新设备根本配不了网
   if (!_requireAuth(true)) return;
+  if (!_wifiWebAllowed()) return;
   bool start = _server.hasArg("start") && _server.arg("start") == "1";
   _server.send(200, "application/json; charset=utf-8", _wifi.scanNetworks(start));
 }
@@ -455,18 +491,19 @@ void WebUI::_handleWifiScan() {
 void WebUI::_handleWifiConnect() {
   // 配网是最基础的功能，出厂默认密码状态下也允许（否则新设备根本连不上网）
   if (!_requireAuth(true)) return;
+  if (!_wifiWebAllowed()) return;
   String ssid = _server.arg("ssid");
   String pass = _server.arg("password");
   if (ssid.length() == 0 || ssid.length() > 32 ||
       (pass.length() > 0 && (pass.length() < 8 || pass.length() > 63))) {
     _server.send(400, "application/json; charset=utf-8",
-                 "{\"success\":false,\"error\":\"SSID 1-32 字节；密码留空或 8-63 字节\"}");
+                 "{\"success\":false,\"error\":\"SSID must be 1-32 bytes; password empty or 8-63 bytes\"}");
     return;
   }
   // 非阻塞：先回响应，task() 里再动射频；热点全程不关，结果走 /api/wifi/connect-state
   if (!_wifi.requestConnect(ssid, pass)) {
     _server.send(409, "application/json; charset=utf-8",
-                 "{\"success\":false,\"error\":\"正在连接中，请稍候\"}");
+                 "{\"success\":false,\"error\":\"Already connecting, please wait\"}");
     return;
   }
   _server.send(200, "application/json; charset=utf-8", "{\"success\":true,\"pending\":true}");
@@ -505,17 +542,91 @@ void WebUI::_handleNotFound() {
   _server.send(404, "text/plain", "Not Found");
 }
 
+static void sendFail(WebServer& s, int code, const String& err) {
+  s.send(code, "application/json; charset=utf-8", "{\"success\":false,\"error\":\"" + err + "\"}");
+}
+
+// Web Wi-Fi setup switch. Never blocks setup/fallback AP mode, or the user could be locked out.
+bool WebUI::_wifiWebAllowed() {
+  if (g_feat.wifiweb || _wifi.getMode() != WSTATE_STATION || _wifi.isFallbackAp()) return true;
+  sendFail(_server, 403, "Wi-Fi setup from the web is disabled in Settings");
+  return false;
+}
+
+// POST name=<server name>&mdns=1&wifiweb=1&ota=1&ipp=1&usbip=1&history=1 -> save to NVS + reboot
+void WebUI::_handleSettings() {
+  if (!_requireAuth()) return;
+  String name = _server.arg("name");
+  name.trim();
+  name.toLowerCase();
+  if (!validServerName(name.c_str())) {
+    sendFail(_server, 400, "Server name: 1-63 chars, a-z 0-9 and '-', not starting or ending with '-'");
+    return;
+  }
+  Features f;
+  f.mdns    = _server.arg("mdns") == "1";
+  f.wifiweb = _server.arg("wifiweb") == "1";
+  f.ota     = _server.arg("ota") == "1";
+  f.ipp     = _server.arg("ipp") == "1";
+  f.usbip   = _server.arg("usbip") == "1";
+  f.history = _server.arg("history") == "1";
+  featuresSave(f);
+  serverNameSave(name);
+  Serial.printf("[Web] Settings saved (name=%s), restarting\n", name.c_str());
+  _server.send(200, "application/json", "{\"success\":true}");
+  delay(400);
+  ESP.restart();
+}
+
+// POST url=https://... : device downloads the firmware itself and flashes it.
+// Certificate is checked against the built-in root-CA bundle (no setInsecure()).
+void WebUI::_handleOtaUrl() {
+  if (!_requireAuth()) return;
+  if (!g_feat.ota) { sendFail(_server, 403, "OTA is disabled in Settings"); return; }
+  String url = _server.arg("url");
+  url.trim();
+  if (!url.startsWith("https://") || url.length() > 512) {
+    sendFail(_server, 400, "URL must start with https://");
+    return;
+  }
+  if (_printSvr.getCurrentJob().active) {
+    sendFail(_server, 409, "A print job is running, try again when idle");
+    return;
+  }
+
+  NetworkClientSecure client;
+  client.setCACertBundle(x509_crt_bundle_start, x509_crt_bundle_end - x509_crt_bundle_start);
+  httpUpdate.rebootOnUpdate(false);
+  httpUpdate.setFollowRedirects(HTTPC_FORCE_FOLLOW_REDIRECTS);   // e.g. GitHub release assets
+  httpUpdate.onProgress([](int, int) { esp_task_wdt_reset(); }); // loop() is blocked meanwhile
+
+  Serial.printf("[OTA] Updating from %s\n", url.c_str());
+  otaSuspendPrintTask();
+  t_httpUpdate_return r = httpUpdate.update(client, url);
+  if (r == HTTP_UPDATE_OK) {
+    Serial.println("[OTA] Update from URL done, restarting");
+    _server.send(200, "application/json", "{\"success\":true}");
+    delay(400);
+    ESP.restart();
+  }
+  otaResumePrintTask();
+  String err = (r == HTTP_UPDATE_NO_UPDATES) ? String("Server reported no update")
+                                             : httpUpdate.getLastErrorString();
+  Serial.printf("[OTA] Update from URL failed: %s\n", err.c_str());
+  sendFail(_server, 502, _jsonEscape(err));
+}
+
 // ---------------------------------------------------------------
 //  静态页面（放 flash，不像以前那样每次请求都在堆上拼一个 30KB 的 String）
 // ---------------------------------------------------------------
 static const char PAGE_HTML[] PROGMEM = R"rawliteral(
 <!DOCTYPE html>
-<html lang="zh-CN">
+<html lang="en">
 <head>
 <meta charset="UTF-8">
 <meta name="viewport" content="width=device-width,initial-scale=1,viewport-fit=cover">
 <meta name="theme-color" content="#0b1220">
-<title>WiFi 打印服务器</title>
+<title>Wi-Fi Print Server</title>
 <style>
 :root{
   --bg:#0b1220;--card:#141c2e;--card2:#1b2537;--line:#26314a;--tx:#e6ecf7;--tx2:#93a2bd;--tx3:#68788f;
@@ -592,6 +703,11 @@ ol b{color:var(--tx)}
   82%{opacity:1}100%{opacity:0;transform:translateY(6px)}}
 .foot{text-align:center;color:#3c4a63;font-size:.72rem;margin-top:22px}
 code{background:#0f1729;padding:1px 5px;border-radius:4px;font-size:.78rem;color:#93c5fd}
+table.h{width:100%;border-collapse:collapse;font-size:.78rem}
+table.h th{color:var(--tx3);font-weight:600;text-align:left;padding:5px 4px;border-bottom:1px solid var(--line)}
+table.h td{padding:5px 4px;border-bottom:1px solid var(--line);color:var(--tx2);white-space:nowrap}
+label.sw{display:flex;align-items:center;gap:9px;padding:6px 0;font-size:.84rem;color:var(--tx2);cursor:pointer}
+label.sw input{width:16px;height:16px;accent-color:var(--acc)}
 </style>
 </head>
 <body>
@@ -600,20 +716,20 @@ code{background:#0f1729;padding:1px 5px;border-radius:4px;font-size:.78rem;color
     <div class="brand">
       <div class="ico">&#x1F5A8;</div>
       <div>
-        <div class="t">WiFi 打印服务器</div>
-        <div class="s" id="topSub">正在读取状态…</div>
+        <div class="t" id="topName">Wi-Fi Print Server</div>
+        <div class="s" id="topSub">Loading status…</div>
       </div>
     </div>
     <div style="display:flex;gap:8px;align-items:center">
       <span class="chip" id="topFw">—</span>
-      <button class="btn btn-ghost btn-sm box-none" id="btnLogout" onclick="doLogout()">退出</button>
+      <button class="btn btn-ghost btn-sm box-none" id="btnLogout" onclick="doLogout()">Log out</button>
     </div>
   </header>
 
   <div class="banner warn box-none" id="needChange">
     <span>&#9888;</span>
-    <div><b>正在使用出厂默认密码。</b>出于安全考虑，除「连接 WiFi」和「修改密码」外的所有操作已被锁定。
-    请到 <b>系统 → 修改管理员密码</b> 里先改掉默认口令。</div>
+    <div><b>The factory default password is still in use.</b> For security, everything except "Connect Wi-Fi" and
+    "Change password" is locked. Go to <b>System → Change admin password</b> first.</div>
   </div>
   <div class="banner err box-none" id="prStall">
     <span>&#9888;</span>
@@ -621,212 +737,248 @@ code{background:#0f1729;padding:1px 5px;border-radius:4px;font-size:.78rem;color
   </div>
 
   <nav class="tabs">
-    <button class="tab active" id="tab-ov" onclick="tab('ov')">概览</button>
-    <button class="tab" id="tab-pr" onclick="tab('pr')">打印机</button>
-    <button class="tab" id="tab-net" onclick="tab('net')">网络</button>
-    <button class="tab" id="tab-sys" onclick="tab('sys')">系统</button>
-    <button class="tab" id="tab-gd" onclick="tab('gd')">添加打印机</button>
+    <button class="tab active" id="tab-ov" onclick="tab('ov')">Overview</button>
+    <button class="tab" id="tab-pr" onclick="tab('pr')">Printer</button>
+    <button class="tab" id="tab-net" onclick="tab('net')">Network</button>
+    <button class="tab" id="tab-sys" onclick="tab('sys')">System</button>
+    <button class="tab" id="tab-gd" onclick="tab('gd')">Add printer</button>
   </nav>
 
-  <!-- ========== 概览 ========== -->
+  <!-- ========== Overview ========== -->
   <div class="panel on" id="pnl-ov">
     <div class="grid">
       <div class="card">
-        <h2>打印机</h2>
-        <div class="row"><span class="k">状态</span><span id="p-state" class="badge b-gray">—</span></div>
-        <div class="row"><span class="k">1284 端口</span><span id="p-port" class="badge b-gray">—</span></div>
-        <div class="row"><span class="k">型号</span><span class="v" id="p-mdl">—</span></div>
-        <div class="row"><span class="k">制造商</span><span class="v" id="p-mfg">—</span></div>
-        <div class="row"><span class="k">命令语言</span><span class="v" id="p-cmd">—</span></div>
+        <h2>Printer</h2>
+        <div class="row"><span class="k">State</span><span id="p-state" class="badge b-gray">—</span></div>
+        <div class="row"><span class="k">1284 port</span><span id="p-port" class="badge b-gray">—</span></div>
+        <div class="row"><span class="k">Model</span><span class="v" id="p-mdl">—</span></div>
+        <div class="row"><span class="k">Manufacturer</span><span class="v" id="p-mfg">—</span></div>
+        <div class="row"><span class="k">Command set</span><span class="v" id="p-cmd">—</span></div>
       </div>
 
       <div class="card">
-        <h2>当前作业</h2>
-        <div class="row"><span class="k">进行中</span><span id="j-active" class="badge b-gray">空闲</span></div>
-        <div class="row"><span class="k">客户端</span><span class="v" id="j-client">—</span></div>
-        <div class="row"><span class="k">已接收</span><span class="v" id="j-recv">—</span></div>
-        <div class="row"><span class="k">已发往 USB</span><span class="v" id="j-sent">—</span></div>
-        <div class="row"><span class="k">回读已回收</span><span class="v" id="j-ret">—</span></div>
-        <div class="row"><span class="k">速率 / 用时</span><span class="v" id="j-rate">—</span></div>
-        <div class="hint">Raw Socket :9100 &middot; 同一时刻只接受一个连接</div>
+        <h2>Current job</h2>
+        <div class="row"><span class="k">Active</span><span id="j-active" class="badge b-gray">Idle</span></div>
+        <div class="row"><span class="k">Client</span><span class="v" id="j-client">—</span></div>
+        <div class="row"><span class="k">Received</span><span class="v" id="j-recv">—</span></div>
+        <div class="row"><span class="k">Sent to USB</span><span class="v" id="j-sent">—</span></div>
+        <div class="row"><span class="k">Read back</span><span class="v" id="j-ret">—</span></div>
+        <div class="row"><span class="k">Rate / time</span><span class="v" id="j-rate">—</span></div>
+        <div class="hint">Raw socket :9100 &middot; one connection at a time (the PC spooler queues the rest)</div>
       </div>
 
       <div class="card">
-        <h2>统计</h2>
-        <div class="row"><span class="k">累计作业</span><span class="v" id="s-jobs">0</span></div>
-        <div class="row"><span class="k">累计数据量</span><span class="v" id="s-bytes">0 B</span></div>
-        <div class="row"><span class="k">失败作业</span><span class="v" id="s-fail">0</span></div>
-        <div class="row"><span class="k">USB 传输错误</span><span class="v" id="s-txerr">0</span></div>
-        <div class="row"><span class="k">忙时拒绝连接</span><span class="v" id="s-rej">0</span></div>
-        <div class="row"><span class="k">最近一次</span><span class="v" id="s-last">—</span></div>
+        <h2>Statistics</h2>
+        <div class="row"><span class="k">Total jobs</span><span class="v" id="s-jobs">0</span></div>
+        <div class="row"><span class="k">Total data</span><span class="v" id="s-bytes">0 B</span></div>
+        <div class="row"><span class="k">Failed jobs</span><span class="v" id="s-fail">0</span></div>
+        <div class="row"><span class="k">USB transfer errors</span><span class="v" id="s-txerr">0</span></div>
+        <div class="row"><span class="k">Rejected while busy</span><span class="v" id="s-rej">0</span></div>
+        <div class="row"><span class="k">Last job</span><span class="v" id="s-last">—</span></div>
       </div>
 
       <div class="card">
-        <h2>设备</h2>
-        <div class="row"><span class="k">运行时长</span><span class="v" id="y-up">—</span></div>
-        <div class="row"><span class="k">可用内存</span><span class="v" id="y-heap">—</span></div>
-        <div class="row"><span class="k">可用 PSRAM</span><span class="v" id="y-psram">—</span></div>
-        <div class="row"><span class="k">固件版本</span><span class="v" id="y-fw">—</span></div>
+        <h2>Device</h2>
+        <div class="row"><span class="k">Uptime</span><span class="v" id="y-up">—</span></div>
+        <div class="row"><span class="k">Free heap</span><span class="v" id="y-heap">—</span></div>
+        <div class="row"><span class="k">Free PSRAM</span><span class="v" id="y-psram">—</span></div>
+        <div class="row"><span class="k">Firmware</span><span class="v" id="y-fw">—</span></div>
+      </div>
+
+      <div class="card" id="hist-card">
+        <h2>Job history (last 20, cleared on reboot)</h2>
+        <table class="h"><thead><tr><th>Ended</th><th>Client</th><th>Proto</th><th>Size</th><th>Time</th><th>Result</th></tr></thead>
+        <tbody id="hist-body"><tr><td colspan="6">No jobs yet</td></tr></tbody></table>
       </div>
     </div>
   </div>
 
-  <!-- ========== 打印机 ========== -->
+  <!-- ========== Printer ========== -->
   <div class="panel" id="pnl-pr">
     <div class="grid">
       <div class="card">
-        <h2>USB 链路</h2>
-        <div class="row"><span class="k">连接状态</span><span id="u-conn" class="badge b-gray">—</span></div>
+        <h2>USB link</h2>
+        <div class="row"><span class="k">Connection</span><span id="u-conn" class="badge b-gray">—</span></div>
         <div class="row"><span class="k">VID : PID</span><span class="v" id="u-vidpid">—</span></div>
-        <div class="row"><span class="k">USB 版本</span><span class="v" id="u-ver">—</span></div>
-        <div class="row"><span class="k">设备地址</span><span class="v" id="u-addr">—</span></div>
-        <div class="row"><span class="k">打印机接口</span><span class="v" id="u-iface">—</span></div>
-        <div class="row"><span class="k">传输协议</span><span class="v" id="u-proto">—</span></div>
+        <div class="row"><span class="k">USB version</span><span class="v" id="u-ver">—</span></div>
+        <div class="row"><span class="k">Device address</span><span class="v" id="u-addr">—</span></div>
+        <div class="row"><span class="k">Printer interface</span><span class="v" id="u-iface">—</span></div>
+        <div class="row"><span class="k">Protocol</span><span class="v" id="u-proto">—</span></div>
         <div class="row"><span class="k">Bulk OUT</span><span class="v" id="u-epout">—</span></div>
         <div class="row"><span class="k">Bulk IN</span><span class="v" id="u-epin">—</span></div>
         <div class="row"><span class="k">IPP-over-USB</span><span id="u-ipp" class="badge b-gray">—</span></div>
-        <div class="row"><span class="k">重枚举次数</span><span class="v" id="u-enum">—</span></div>
+        <div class="row"><span class="k">Enumerations</span><span class="v" id="u-enum">—</span></div>
         <div class="hint" id="p-raw">—</div>
       </div>
 
       <div class="card">
-        <h2>打印机详情</h2>
-        <div class="row"><span class="k">序列号</span><span class="v" id="p-sn">—</span></div>
-        <div class="row"><span class="k">设备类别</span><span class="v" id="p-cls">—</span></div>
-        <div class="row"><span class="k">端口状态</span><span class="v" id="p-status">—</span></div>
-        <div class="row"><span class="k">状态更新</span><span class="v" id="p-age">—</span></div>
-        <div class="hint">打印测试页和软复位都是异步执行：点一下按钮后设备会在空闲时处理，
-          遇到不应答的打印机最多要等 30 秒，期间网页保持可用。</div>
+        <h2>Printer details</h2>
+        <div class="row"><span class="k">Serial number</span><span class="v" id="p-sn">—</span></div>
+        <div class="row"><span class="k">Device class</span><span class="v" id="p-cls">—</span></div>
+        <div class="row"><span class="k">Port status</span><span class="v" id="p-status">—</span></div>
+        <div class="row"><span class="k">Status age</span><span class="v" id="p-age">—</span></div>
+        <div class="hint">Test page and soft reset run in the background: the device handles them when idle.
+          An unresponsive printer can take up to 30 s; the web page stays usable meanwhile.</div>
         <div class="btns">
-          <button class="btn btn-primary btn-sm" id="btn-testpage" onclick="testPage()">打印测试页</button>
-          <button class="btn btn-sm" onclick="prnReset()">软复位打印机</button>
+          <button class="btn btn-primary btn-sm" id="btn-testpage" onclick="testPage()">Print test page</button>
+          <button class="btn btn-sm" onclick="prnReset()">Soft-reset printer</button>
         </div>
         <div class="hint" id="tp-note" style="display:none">
-          这台打印机是主机型（只认电脑驱动产生的数据流），固件自带的纯文本测试页打不出来，
-          还会把它卡在“正在打印”。已禁用该按钮 —— 请用电脑打印一页来验证链路。
+          This is a host-based printer (it only understands data from the PC driver). The built-in plain-text
+          test page would not print and could hang it, so the button is disabled. Print a page from a PC instead.
         </div>
         <div class="hint" id="op-msg"></div>
       </div>
     </div>
   </div>
 
-  <!-- ========== 网络 ========== -->
+  <!-- ========== Network ========== -->
   <div class="panel" id="pnl-net">
     <div class="grid">
       <div class="card">
-        <h2>WiFi 状态</h2>
-        <div class="row"><span class="k">状态</span><span id="w-state" class="badge b-gray">—</span></div>
-        <div class="row"><span class="k">网络</span><span class="v" id="w-ssid">—</span></div>
-        <div class="row"><span class="k">IP 地址</span><span class="v" id="w-ip">—</span></div>
-        <div class="row"><span class="k">信号（当前）</span><span class="v" id="w-rssi">—</span></div>
-        <div class="row"><span class="k">近 1 分钟最差</span><span class="v" id="w-rssimin">—</span></div>
-        <div class="row"><span class="k">近 1 分钟均值</span><span class="v" id="w-rssiavg">—</span></div>
-        <div class="row"><span class="k">离线时长</span><span class="v" id="w-offline">—</span></div>
-        <div class="row"><span class="k">断线 / 重连次数</span><span class="v" id="w-cnt">—</span></div>
-        <div class="row"><span class="k">当前重试间隔</span><span class="v" id="w-retry">—</span></div>
-        <div class="row"><span class="k">后备配网 AP</span><span id="w-fb" class="badge b-gray">未开启</span></div>
-        <div class="hint">信号长期低于 <b>-75 dBm</b> 建议挪近路由器或加中继；低于 <b>-60 dBm</b> 才算健康。</div>
+        <h2>Wi-Fi status</h2>
+        <div class="row"><span class="k">State</span><span id="w-state" class="badge b-gray">—</span></div>
+        <div class="row"><span class="k">Network</span><span class="v" id="w-ssid">—</span></div>
+        <div class="row"><span class="k">IP address</span><span class="v" id="w-ip">—</span></div>
+        <div class="row"><span class="k">mDNS name</span><span class="v" id="w-mdns">—</span></div>
+        <div class="row"><span class="k">Signal (now)</span><span class="v" id="w-rssi">—</span></div>
+        <div class="row"><span class="k">Worst, last minute</span><span class="v" id="w-rssimin">—</span></div>
+        <div class="row"><span class="k">Average, last minute</span><span class="v" id="w-rssiavg">—</span></div>
+        <div class="row"><span class="k">Offline for</span><span class="v" id="w-offline">—</span></div>
+        <div class="row"><span class="k">Disconnects / reconnects</span><span class="v" id="w-cnt">—</span></div>
+        <div class="row"><span class="k">Retry interval</span><span class="v" id="w-retry">—</span></div>
+        <div class="row"><span class="k">Fallback setup AP</span><span id="w-fb" class="badge b-gray">Off</span></div>
+        <div class="hint">A signal below <b>-75 dBm</b> for long periods: move closer to the router or add a repeater.
+          <b>-60 dBm</b> or better is healthy.</div>
       </div>
 
-      <div class="card">
-        <h2>连接到别的 WiFi</h2>
-        <select id="w-sel"><option value="">-- 先点扫描 --</option></select>
-        <input type="password" id="w-pass" placeholder="WiFi 密码" autocomplete="off">
+      <div class="card" id="wifi-card">
+        <h2>Connect to another Wi-Fi</h2>
+        <select id="w-sel"><option value="">-- Scan first --</option></select>
+        <input type="password" id="w-pass" placeholder="Wi-Fi password" autocomplete="off">
         <div class="btns">
-          <button class="btn btn-sm" onclick="scanWifi()">扫描网络</button>
-          <button class="btn btn-primary btn-sm" onclick="connectWifi()">连接</button>
+          <button class="btn btn-sm" onclick="scanWifi()">Scan</button>
+          <button class="btn btn-primary btn-sm" onclick="connectWifi()">Connect</button>
         </div>
-        <div class="hint">仅支持 2.4GHz。连上后设备会换 IP，页面会自动跳转到新地址。
-          如果以后忘了 WiFi 密码或路由器换了 SSID，设备离线 3 分钟后会自动开一个
-          <b>PrintServer-Setup</b> 热点，连上去就能重新配置。</div>
+        <div class="hint">2.4 GHz only. The device gets a new IP after connecting.
+          If the Wi-Fi password or SSID changes later, the device opens a
+          <b>PrintServer-Setup</b> hotspot after 3 minutes offline so you can set it again.</div>
+      </div>
+      <div class="card box-none" id="wifi-off">
+        <h2>Connect to another Wi-Fi</h2>
+        <div class="hint" style="margin-top:0">Wi-Fi setup from the web is turned off (System → Server name &amp; features).
+          It is always available again in the <b>PrintServer-Setup</b> hotspot.</div>
       </div>
     </div>
   </div>
 
-  <!-- ========== 系统 ========== -->
+  <!-- ========== System ========== -->
   <div class="panel" id="pnl-sys">
     <div class="grid">
       <div class="card">
-        <h2>修改管理员密码</h2>
-        <input type="password" id="pw-old" placeholder="当前密码" autocomplete="current-password">
-        <input type="password" id="pw-new" placeholder="新密码（至少 4 位）" autocomplete="new-password">
-        <input type="password" id="pw-new2" placeholder="再输一次新密码" autocomplete="new-password">
-        <div class="btns"><button class="btn btn-primary btn-sm" onclick="changePwd()">保存新密码</button></div>
-        <div class="hint">改完密码所有登录会话会被踢下线（当前浏览器会自动重新登录）。
-          <b>忘记密码的救场办法</b>：按住设备上的 BOOT 键 10 秒不放，即可清空密码回到出厂状态。</div>
+        <h2>Server name &amp; features</h2>
+        <input type="text" id="cfg-name" placeholder="printserver" maxlength="63" autocomplete="off">
+        <div class="hint" style="margin-top:0;margin-bottom:8px">Used as <code>&lt;name&gt;.local</code> (mDNS), DHCP hostname and printer name.
+          a-z, 0-9 and '-' only.</div>
+        <label class="sw"><input type="checkbox" id="cfg-mdns"> mDNS / auto-discovery</label>
+        <label class="sw"><input type="checkbox" id="cfg-wifiweb"> Wi-Fi setup from this page</label>
+        <label class="sw"><input type="checkbox" id="cfg-ota"> Firmware update (OTA)</label>
+        <label class="sw"><input type="checkbox" id="cfg-ipp"> IPP server (port 631)</label>
+        <label class="sw"><input type="checkbox" id="cfg-usbip"> USB/IP server (port 3240, no password, Linux only)</label>
+        <label class="sw"><input type="checkbox" id="cfg-history"> Job history</label>
+        <div class="btns"><button class="btn btn-primary btn-sm" onclick="saveSettings()">Save &amp; restart</button></div>
+        <div class="hint">The admin page and the setup hotspot can't be turned off, so you can't lock yourself out.</div>
       </div>
 
       <div class="card">
-        <h2>固件升级（OTA）</h2>
+        <h2>Change admin password</h2>
+        <input type="password" id="pw-old" placeholder="Current password" autocomplete="current-password">
+        <input type="password" id="pw-new" placeholder="New password (at least 4 characters)" autocomplete="new-password">
+        <input type="password" id="pw-new2" placeholder="Repeat new password" autocomplete="new-password">
+        <div class="btns"><button class="btn btn-primary btn-sm" onclick="changePwd()">Save new password</button></div>
+        <div class="hint">Changing the password logs out all sessions (this browser logs in again automatically).
+          <b>Forgot it?</b> Hold the BOOT button on the device for 10 seconds to clear the password.</div>
+      </div>
+
+      <div class="card" id="ota-card">
+        <h2>Firmware update (OTA)</h2>
         <input type="file" id="fw-file" accept=".bin">
-        <input type="password" id="fw-pw" placeholder="OTA 密码（config.h 未设就留空）">
-        <div class="btns"><button class="btn btn-primary btn-sm" onclick="doOta()">上传并升级</button></div>
+        <input type="password" id="fw-pw" placeholder="OTA password (leave empty if not set in config.h)">
+        <div class="btns"><button class="btn btn-primary btn-sm" onclick="doOta()">Upload &amp; update</button></div>
         <div class="bar"><div class="fill" id="fw-bar"></div></div>
-        <div class="hint" id="fw-msg">选择 Arduino IDE 导出的 .bin 文件，上传后设备自动重启。</div>
+        <div class="hint" id="fw-msg">Pick the PlatformIO build <code>.pio/build/usb/firmware.bin</code>; the device restarts after upload.</div>
+        <div style="border-top:1px solid var(--line);margin-top:13px;padding-top:12px">
+          <input type="text" id="fw-url" placeholder="https://example.com/firmware.bin" autocomplete="off">
+          <div class="btns"><button class="btn btn-sm" onclick="otaUrl()">Update from URL</button></div>
+          <div class="hint" id="fw-url-msg">HTTPS only; the server certificate is checked. Takes up to a minute.</div>
+        </div>
+      </div>
+      <div class="card box-none" id="ota-off">
+        <h2>Firmware update (OTA)</h2>
+        <div class="hint" style="margin-top:0">OTA is turned off. Enable it in "Server name &amp; features", or flash over USB.</div>
       </div>
 
       <div class="card">
-        <h2>运维操作</h2>
-        <div class="hint" style="margin-top:0">长时间运行后如果出现打印异常，先试重启；
-          仍不行再恢复出厂（会清掉 WiFi 配置和管理员密码，需要重新配网）。</div>
+        <h2>Maintenance</h2>
+        <div class="hint" style="margin-top:0">If printing misbehaves after a long uptime, try a restart first.
+          Factory reset clears Wi-Fi, the admin password, the server name and feature switches.</div>
         <div class="btns">
-          <button class="btn btn-sm" onclick="restart()">重启设备</button>
-          <button class="btn btn-danger btn-sm" onclick="factoryReset()">恢复出厂设置</button>
+          <button class="btn btn-sm" onclick="restart()">Restart device</button>
+          <button class="btn btn-danger btn-sm" onclick="factoryReset()">Factory reset</button>
         </div>
       </div>
     </div>
   </div>
 
-  <!-- ========== 添加打印机 ========== -->
+  <!-- ========== Add printer ========== -->
   <div class="panel" id="pnl-gd">
     <div class="card">
-      <h2>在电脑上添加这台打印机</h2>
+      <h2>Add this printer on a computer</h2>
       <div class="two">
         <div>
           <p class="k" style="margin-bottom:8px">Windows 10 / 11</p>
           <ol>
-            <li>先装好 <b><span class="pmdl">该打印机</span></b> 的官方驱动</li>
-            <li>设置 → 蓝牙和其他设备 → 打印机和扫描仪 → <b>添加设备</b></li>
-            <li>点「<b>手动添加</b>」→「<b>使用 TCP/IP 地址或主机名添加打印机</b>」</li>
-            <li>设备类型选 <b>TCP/IP 设备</b>，主机名填 <b><span class="ipv">—</span></b></li>
-            <li>查询失败时点「<b>自定义</b>」→ 协议选 <b>Raw</b>，端口 <b>9100</b></li>
-            <li><b>务必取消勾选「SNMP 状态已启用」</b></li>
-            <li>驱动选已安装的 <b><span class="pmdl">该打印机</span></b></li>
+            <li>Install the official driver for <b><span class="pmdl">this printer</span></b></li>
+            <li>Settings → Bluetooth &amp; devices → Printers &amp; scanners → <b>Add device</b></li>
+            <li>Click "<b>Add manually</b>" → "<b>Add a printer using an IP address or hostname</b>"</li>
+            <li>Device type <b>TCP/IP Device</b>, hostname <b><span class="ipv">—</span></b></li>
+            <li>If detection fails: "<b>Custom</b>" → protocol <b>Raw</b>, port <b>9100</b></li>
+            <li><b>Untick "SNMP Status Enabled"</b></li>
+            <li>Choose the installed <b><span class="pmdl">this printer</span></b> driver</li>
           </ol>
         </div>
         <div>
-          <p class="k" style="margin-bottom:8px">macOS</p>
+          <p class="k" style="margin-bottom:8px">Linux (CUPS)</p>
           <ol>
-            <li>先装 <span class="pmdl">该打印机</span> 的官方驱动（或用 Gutenprint）</li>
-            <li>系统设置 → 打印机与扫描器 → <b>添加打印机</b></li>
-            <li>切到 <b>IP</b> 标签页</li>
-            <li>协议选 <b>HP Jetdirect - Socket</b></li>
-            <li>地址填 <b><span class="ipv">—</span></b>，队列留空</li>
-            <li>「使用」选 <b>选择软件</b> → 搜 <span class="pmdl">该打印机</span> 的型号</li>
-            <li>添加后如果显示离线，手动点「<b>恢复</b>」</li>
+            <li>Open <code>http://localhost:631</code> → Administration → <b>Add Printer</b></li>
+            <li>Choose <b>AppSocket/HP JetDirect</b></li>
+            <li>Connection: <code>socket://<span class="ipv2">—</span>:9100</code></li>
+            <li>Pick the driver for <span class="pmdl">this printer</span></li>
+            <li>Or from a shell: <code>lpadmin -p office -E -v socket://<span class="ipv2">—</span>:9100 -m everywhere</code>
+              (replace <code>-m everywhere</code> with the model's PPD for non-IPP printers)</li>
           </ol>
         </div>
       </div>
-      <div class="hint">驱动装在各自电脑上，ESP32 只做 USB 数据透明转发 —— 这也是它对所有页面描述语言
-        （PCL / PostScript / ESC-POS / PJL / GDI 主机型）通用的原因。打印地址 <code>socket://<span class="ipv2">—</span>:9100</code></div>
+      <div class="hint">The driver runs on each computer; the ESP32 only forwards the USB data unchanged, which is why it works
+        with any page language (PCL / PostScript / ESC-P / PJL / host-based GDI). Print address <code>socket://<span class="ipv2">—</span>:9100</code></div>
     </div>
   </div>
 
-  <div class="foot">ESP32-S3 WiFi Print Server</div>
+  <div class="foot">ESP32-S3 Wi-Fi Print Server &middot; based on LoveLH/ESP32-S3-USB-PrintServer (MIT)</div>
 </div>
 
-<!-- ========== 登录遮罩 ========== -->
+<!-- ========== Login ========== -->
 <div class="mask" id="loginMask">
   <div class="login">
-    <h2>管理员登录</h2>
-    <p class="hint" id="lgHint" style="margin-bottom:14px">查看和修改设置需要管理员身份。</p>
-    <input id="lgUser" type="text" autocomplete="username" placeholder="账号">
-    <input id="lgPass" type="password" autocomplete="current-password" placeholder="密码">
-    <div class="btns"><button class="btn btn-primary" style="flex:1" onclick="doLogin()">登录</button></div>
+    <h2>Admin login</h2>
+    <p class="hint" id="lgHint" style="margin-bottom:14px">Viewing and changing settings requires admin login.</p>
+    <input id="lgUser" type="text" autocomplete="username" placeholder="User">
+    <input id="lgPass" type="password" autocomplete="current-password" placeholder="Password">
+    <div class="btns"><button class="btn btn-primary" style="flex:1" onclick="doLogin()">Log in</button></div>
     <div class="hint" id="lgMsg"></div>
     <div class="hint" style="border-top:1px solid var(--line);padding-top:10px;margin-top:12px">
-      新设备默认账号 <b>admin</b> / 密码 <b>admin</b>。<br>
-      忘记密码：按住设备上的 BOOT 键 10 秒不放即可清空。
+      New devices: user <b>admin</b> / password <b>admin</b>.<br>
+      Forgot the password: hold the BOOT button for 10 seconds.
     </div>
   </div>
 </div>
@@ -837,7 +989,7 @@ code{background:#0f1729;padding:1px 5px;border-radius:4px;font-size:.78rem;color
 function $(i){return document.getElementById(i)}
 function kb(b){if(b<1024)return b+' B';if(b<1048576)return (b/1024).toFixed(1)+' KB';return (b/1048576).toFixed(2)+' MB'}
 function ups(s){var d=Math.floor(s/86400),h=Math.floor((s%86400)/3600),m=Math.floor((s%3600)/60),x=s%60;
-  return (d?d+'天':'')+h+'时'+m+'分'+x+'秒'}
+  return (d?d+'d ':'')+h+'h '+m+'m '+x+'s'}
 function usbVer(h){while(h.length<4)h='0'+h;return parseInt(h.substr(0,2),16)+'.'+h.substr(2)}
 function setB(id,cls,txt){var e=$(id);if(!e)return;e.className='badge '+cls;e.textContent=txt}
 function show(id,on){var e=$(id);if(e)e.style.display=on?'':'none'}
@@ -860,7 +1012,7 @@ function post(url,body){
     .then(function(r){return r.json().catch(function(){return {success:r.ok}}) })
     .then(function(d){
       if(d&&d.error==='unauthorized'){needLogin();return {fail:true}}
-      if(d&&d.error==='default-password'){toast('请先把出厂默认密码改掉','err');return {fail:true}}
+      if(d&&d.error==='default-password'){toast('Change the factory default password first','err');return {fail:true}}
       return d||{};
     });
 }
@@ -875,32 +1027,31 @@ function hideLogin(){ $('loginMask').style.display='none'; $('btnLogout').style.
 
 function doLogin(){
   var u=$('lgUser').value,p=$('lgPass').value;
-  $('lgMsg').textContent='登录中…';
+  $('lgMsg').textContent='Logging in…';
   post('/api/auth/login','user='+encodeURIComponent(u)+'&pass='+encodeURIComponent(p))
   .then(function(d){
     if(d.success){
       $('lgPass').value='';$('lgMsg').textContent='';
       hideLogin();AUTH.authenticated=true;AUTH.needChange=d.needChange;
-      toast('登录成功','ok');refresh();
+      toast('Logged in','ok');cfgLoaded=false;refresh();
     } else {
-      $('lgMsg').textContent=d.error||'登录失败';
-      if(d.fail===false){}
+      $('lgMsg').textContent=d.error||'Login failed';
     }
   });
 }
 function doLogout(){
   post('/api/auth/logout','').then(function(){
-    needLogin();AUTH.authenticated=false;toast('已退出登录','ok');
+    needLogin();AUTH.authenticated=false;toast('Logged out','ok');
   });
 }
 function changePwd(){
   var o=$('pw-old').value,n=$('pw-new').value,n2=$('pw-new2').value;
-  if(!o||!n){ toast('请填写完整','err'); return; }
+  if(!o||!n){ toast('Please fill in all fields','err'); return; }
   post('/api/auth/passwd','oldpass='+encodeURIComponent(o)+'&newpass='+encodeURIComponent(n)+'&newpass2='+encodeURIComponent(n2))
   .then(function(d){
-    if(d.success){ toast('密码已更新','ok'); $('pw-old').value='';$('pw-new').value='';$('pw-new2').value='';
+    if(d.success){ toast('Password updated','ok'); $('pw-old').value='';$('pw-new').value='';$('pw-new2').value='';
       AUTH.needChange=false;refresh(); }
-    else toast(d.error||'修改失败','err');
+    else toast(d.error||'Change failed','err');
   });
 }
 
@@ -914,6 +1065,37 @@ function pollAuth(){
     }).catch(function(){});
 }
 
+// Settings form is filled once per page load, so a refresh doesn't overwrite what the user is typing.
+var cfgLoaded=false;
+function fillSettings(d){
+  if(cfgLoaded||!d.features) return;
+  cfgLoaded=true;
+  $('cfg-name').value=d.name||'';
+  ['mdns','wifiweb','ota','ipp','usbip','history'].forEach(function(k){$('cfg-'+k).checked=!!d.features[k]});
+}
+function saveSettings(){
+  var n=$('cfg-name').value.trim().toLowerCase();
+  if(!/^[a-z0-9]([a-z0-9-]{0,61}[a-z0-9])?$/.test(n)){toast("Name: a-z, 0-9, '-' (not at start/end), max 63",'err');return}
+  if(!confirm('Save settings and restart the device?')) return;
+  var b='name='+encodeURIComponent(n);
+  ['mdns','wifiweb','ota','ipp','usbip','history'].forEach(function(k){b+='&'+k+'='+($('cfg-'+k).checked?1:0)});
+  post('/api/settings',b).then(function(d){
+    if(d.success){toast('Saved, restarting…','ok');setTimeout(function(){location.reload()},12000)}
+    else if(!d.fail) toast(d.error||'Save failed','err');
+  });
+}
+function hist(d){
+  var on=d.features&&d.features.history;
+  show('hist-card',on);
+  if(!on) return;
+  var h=d.history||[],up=d.stats.uptime,rows='';
+  for(var i=0;i<h.length;i++){var r=h[i],ago=up-r[0];
+    rows+='<tr><td>'+(ago<60?ago+'s':ago<3600?Math.floor(ago/60)+'m':Math.floor(ago/3600)+'h')+' ago</td><td>'+esc(r[1])+'</td><td>'+esc(r[2])+
+      '</td><td>'+kb(r[3])+'</td><td>'+(r[4]/1000).toFixed(1)+' s</td><td>'+
+      (r[5]?'<span class="badge b-green">OK</span>':'<span class="badge b-red">Failed</span>')+'</td></tr>'}
+  $('hist-body').innerHTML=rows||'<tr><td colspan="6">No jobs yet</td></tr>';
+}
+
 var lastOps={t:-1,r:-1};
 function refresh(){
   if(document.hidden) return Promise.resolve();
@@ -924,27 +1106,39 @@ function refresh(){
    })
    .then(function(d){
      var ip = d.wifi.connected ? d.wifi.ip : '192.168.4.1';
-     $('topSub').textContent = (d.printer.mdl||'打印机') + '  ·  ' + ip;
+     var name = d.name || 'printserver';
+     $('topName').textContent = name;
+     document.title = name + ' · Print Server';
+     $('topSub').textContent = (d.printer.mdl||'Printer') + '  ·  ' + ip;
      $('topFw').textContent = 'v' + d.stats.fw;
      $('y-up').textContent = ups(d.stats.uptime);
      $('y-heap').textContent = (d.stats.freeHeap/1024).toFixed(0)+' KB';
      $('y-psram').textContent = (d.stats.freePsram/1024).toFixed(0)+' KB';
      $('y-fw').textContent = d.stats.fw;
 
-     // 打印机
+     fillSettings(d);
+     hist(d);
+     if(d.features){
+       show('ota-card',d.features.ota); show('ota-off',!d.features.ota);
+       var wOk=d.features.wifiweb||d.wifi.mode==='ap'||d.wifi.fallbackAp;
+       show('wifi-card',wOk); show('wifi-off',!wOk);
+       $('w-mdns').textContent=d.features.mdns?(name+'.local'):'off';
+     }
+
+     // Printer
      var ps=d.printer.state;
-     if(ps===3) setB('p-state','b-green pulse','打印中');
-     else if(ps===2) setB('p-state','b-green','就绪');
-     else if(ps===1) setB('p-state','b-yellow','初始化中');
-     else setB('p-state','b-red','未连接');
+     if(ps===3) setB('p-state','b-green pulse','Printing');
+     else if(ps===2) setB('p-state','b-green','Ready');
+     else if(ps===1) setB('p-state','b-yellow','Initializing');
+     else setB('p-state','b-red','Not connected');
 
-     if(!d.printer.portStatusValid){ setB('p-port','b-gray','状态不可读'); }
-     else if(d.printer.paperOut){ setB('p-port','b-red','缺纸'); }
-     else if(d.printer.error){ setB('p-port','b-red','打印机报错'); }
-     else if(d.printer.offline){ setB('p-port','b-yellow','离线'); }
-     else { setB('p-port','b-green','正常'); }
+     if(!d.printer.portStatusValid){ setB('p-port','b-gray','Not readable'); }
+     else if(d.printer.paperOut){ setB('p-port','b-red','Out of paper'); }
+     else if(d.printer.error){ setB('p-port','b-red','Printer error'); }
+     else if(d.printer.offline){ setB('p-port','b-yellow','Offline'); }
+     else { setB('p-port','b-green','OK'); }
 
-     var mdlName = d.printer.mdl || '该打印机';
+     var mdlName = d.printer.mdl || 'this printer';
      var pm=document.querySelectorAll('.pmdl');
      for(var i=0;i<pm.length;i++) pm[i].textContent=mdlName;
      $('p-mdl').textContent=d.printer.mdl||'—';
@@ -956,35 +1150,35 @@ function refresh(){
      var tpOk=(d.printer.testPageOk!==false);
      $('btn-testpage').style.display=tpOk?'':'none';
      $('tp-note').style.display=tpOk?'none':'';
-     $('p-age').textContent=d.printer.portStatusValid?(d.printer.statusAge/1000).toFixed(1)+' 秒前':'—';
-     $('p-raw').textContent=d.printer.deviceId?('Device ID: '+d.printer.deviceId):'（该机型未提供 Device ID）';
+     $('p-age').textContent=d.printer.portStatusValid?(d.printer.statusAge/1000).toFixed(1)+' s ago':'—';
+     $('p-raw').textContent=d.printer.deviceId?('Device ID: '+d.printer.deviceId):'(this model provides no Device ID)';
 
      var st=d.printer.stalled;
      show('prStall',st);
-     if(st)$('prStallTxt').innerHTML='<b>打印机连续无响应，已进入保护期。</b>此期间新作业会立刻失败返回，'+
-       '但网页保持可用。原因：'+esc(d.printer.stallReason)+'。请先检查打印机是否缺纸、卡纸或处于错误状态。';
+     if(st)$('prStallTxt').innerHTML='<b>The printer stopped responding; protection mode is on.</b> New jobs fail immediately '+
+       'meanwhile, but this page stays usable. Reason: '+esc(d.printer.stallReason)+'. Check for paper out, paper jam or an error on the printer.';
 
      // USB
-     setB('u-conn', d.usb.attached?'b-green':'b-red', d.usb.attached?'已连接':'未连接');
+     setB('u-conn', d.usb.attached?'b-green':'b-red', d.usb.attached?'Connected':'Not connected');
      $('u-vidpid').textContent=d.usb.attached?(d.usb.vid+':'+d.usb.pid):'—';
      $('u-ver').textContent=d.usb.attached?usbVer(d.usb.bcdUsb):'—';
      $('u-addr').textContent=d.usb.attached?d.usb.devAddr:'—';
      $('u-iface').textContent=d.usb.attached?('#'+d.usb.iface+'  ('+d.usb.ifaceClass+'/'+d.usb.subClass+')'):'—';
      $('u-proto').textContent=d.usb.attached
-       ?(d.usb.protocol===2?'双向 (1284)':d.usb.protocol===1?'单向':d.usb.protocol===3?'IEEE 1284.4':'其他 '+d.usb.protocol):'—';
-     $('u-epout').textContent=d.usb.attached?('0x'+d.usb.epOut+'  '+d.usb.epOutMps+' 字节/包'):'—';
-     $('u-epin').textContent=d.usb.attached?('0x'+d.usb.epIn+'  '+d.usb.epInMps+' 字节/包'):'—';
-     if(d.usb.attached){ if(d.usb.ipp) setB('u-ipp','b-blue','是（'+d.usb.ippIfaces+' 个接口）');
-       else setB('u-ipp','b-gray','否'); } else setB('u-ipp','b-gray','—');
+       ?(d.usb.protocol===2?'Bidirectional (1284)':d.usb.protocol===1?'Unidirectional':d.usb.protocol===3?'IEEE 1284.4':'Other '+d.usb.protocol):'—';
+     $('u-epout').textContent=d.usb.attached?('0x'+d.usb.epOut+'  '+d.usb.epOutMps+' bytes/packet'):'—';
+     $('u-epin').textContent=d.usb.attached?('0x'+d.usb.epIn+'  '+d.usb.epInMps+' bytes/packet'):'—';
+     if(d.usb.attached){ if(d.usb.ipp) setB('u-ipp','b-blue','Yes ('+d.usb.ippIfaces+' interfaces)');
+       else setB('u-ipp','b-gray','No'); } else setB('u-ipp','b-gray','—');
      $('u-enum').textContent=d.usb.enumCount;
 
-     // 作业
+     // Job
      if(d.job.active){
-       setB('j-active','b-green pulse','进行中');
+       setB('j-active','b-green pulse','Printing');
        var rate=d.job.elapsed>500?(d.job.bytesReceived/1024/(d.job.elapsed/1000)).toFixed(1)+' KB/s':'—';
-       $('j-rate').textContent=rate+' / '+(d.job.elapsed/1000).toFixed(1)+' 秒';
+       $('j-rate').textContent=rate+' / '+(d.job.elapsed/1000).toFixed(1)+' s';
      }else{
-       setB('j-active','b-gray','空闲');
+       setB('j-active','b-gray','Idle');
        $('j-rate').textContent='—';
      }
      $('j-client').textContent=d.job.client||'—';
@@ -992,7 +1186,7 @@ function refresh(){
      $('j-sent').textContent=kb(d.job.bytesSent);
      $('j-ret').textContent=kb(d.job.bytesReturned);
 
-     // 统计
+     // Stats
      $('s-jobs').textContent=d.stats.totalJobs;
      $('s-bytes').textContent=kb(d.stats.totalBytes);
      $('s-fail').textContent=d.stats.failedJobs;
@@ -1000,35 +1194,35 @@ function refresh(){
      $('s-rej').textContent=d.stats.rejected;
      $('s-last').textContent=d.stats.lastJob||'—';
 
-     // WiFi
-     if(d.wifi.connected) setB('w-state','b-green','已连接');
-     else setB('w-state', d.wifi.mode==='ap'?'b-yellow':'b-red', d.wifi.mode==='ap'?'配网模式':'已断线');
+     // Wi-Fi
+     if(d.wifi.connected) setB('w-state','b-green','Connected');
+     else setB('w-state', d.wifi.mode==='ap'?'b-yellow':'b-red', d.wifi.mode==='ap'?'Setup mode':'Disconnected');
      $('w-ssid').textContent=d.wifi.ssid||'—';
      $('w-ip').textContent=d.wifi.ip;
      $('w-rssi').textContent=d.wifi.connected?(d.wifi.rssi+' dBm'):'—';
      $('w-rssimin').textContent=d.wifi.rssiMin?(d.wifi.rssiMin+' dBm'):'—';
      $('w-rssiavg').textContent=d.wifi.rssiAvg?(d.wifi.rssiAvg+' dBm'):'—';
-     $('w-offline').textContent=d.wifi.offlineMs>0?ups(Math.floor(d.wifi.offlineMs/1000)):'在线';
-     $('w-cnt').textContent=d.wifi.disconnects+' 次 / '+d.wifi.reconnects+' 次';
-     $('w-retry').textContent=(d.wifi.retryMs/1000)+' 秒';
-     if(d.wifi.fallbackAp) setB('w-fb','b-yellow','已开启'); else setB('w-fb','b-gray','未开启');
+     $('w-offline').textContent=d.wifi.offlineMs>0?ups(Math.floor(d.wifi.offlineMs/1000)):'Online';
+     $('w-cnt').textContent=d.wifi.disconnects+' / '+d.wifi.reconnects;
+     $('w-retry').textContent=(d.wifi.retryMs/1000)+' s';
+     if(d.wifi.fallbackAp) setB('w-fb','b-yellow','On'); else setB('w-fb','b-gray','Off');
 
      var ips=document.getElementsByClassName('ipv');
      for(var k=0;k<ips.length;k++) ips[k].textContent=ip;
      var ips2=document.getElementsByClassName('ipv2');
      for(var k2=0;k2<ips2.length;k2++) ips2[k2].textContent=ip;
 
-     // 异步操作结果
+     // Background operation results
      if(d.ops){
        if(lastOps.t!==d.ops.testpage){
          lastOps.t=d.ops.testpage;
-         if(d.ops.testpage===2) toast('测试页：'+d.ops.testpageMsg,'ok');
-         else if(d.ops.testpage===3) toast('测试页失败：'+d.ops.testpageMsg,'err');
+         if(d.ops.testpage===2) toast('Test page: '+d.ops.testpageMsg,'ok');
+         else if(d.ops.testpage===3) toast('Test page failed: '+d.ops.testpageMsg,'err');
        }
        if(lastOps.r!==d.ops.usbReset){
          lastOps.r=d.ops.usbReset;
          if(d.ops.usbReset===2) toast(d.ops.usbResetMsg,'ok');
-         else if(d.ops.usbReset===3) toast('复位失败：'+d.ops.usbResetMsg,'err');
+         else if(d.ops.usbReset===3) toast('Reset failed: '+d.ops.usbResetMsg,'err');
        }
      }
    }).catch(function(e){});
@@ -1037,25 +1231,26 @@ function esc(s){return String(s==null?'':s).replace(/[&<>"]/g,function(c){
   return {'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;'}[c]})}
 
 function scanWifi(){
-  var sel=$('w-sel');sel.innerHTML='<option value="">扫描中…</option>';
+  var sel=$('w-sel');sel.innerHTML='<option value="">Scanning…</option>';
   var t0=Date.now(),seq0=-1,first=true;
-  // 只有第一次请求带 start=1 触发扫描，之后只读结果（不会重启扫描）。
-  // seq 变了 = 新结果到了。扫描期间热点可能短暂中断，请求失败就继续等。
+  // Only the first request has start=1 (starts a scan); later ones just read results.
+  // A changed seq means new results. The hotspot may drop briefly while scanning, so keep waiting on errors.
   function done(d){
-    sel.innerHTML='<option value="">-- 选择网络 --</option>';
+    sel.innerHTML='<option value="">-- Choose a network --</option>';
     var n=(d&&d.list)||[];
     n.sort(function(a,b){return b.rssi-a.rssi});
     n.forEach(function(x){
       var o=document.createElement('option');
-      o.value=x.ssid;o.textContent=x.ssid+'  ('+x.rssi+' dBm)'+(x.secure?'  需要密码':'');
+      o.value=x.ssid;o.textContent=x.ssid+'  ('+x.rssi+' dBm)'+(x.secure?'  secured':'');
       sel.appendChild(o);
     });
-    if(!n.length) toast(d&&d.err?'扫描失败，请再点一次':'没有扫描到网络','err');
+    if(!n.length) toast(d&&d.err?'Scan failed, please try again':'No networks found','err');
   }
   (function poll(){
     fetch('/api/wifi/scan'+(first?'?start=1':''),{credentials:'same-origin'}).then(function(r){
       if(r.status===401){needLogin();throw new Error('401')} return r.json()})
     .then(function(d){
+      if(d.success===false){toast(d.error,'err');done(null);return}
       if(first){first=false;seq0=d.seq;}
       if(d.seq!==seq0 && !d.scanning){done(d);return}
       if(Date.now()-t0<20000){setTimeout(poll,1000);return}
@@ -1068,66 +1263,77 @@ function scanWifi(){
 }
 function connectWifi(){
   var s=$('w-sel').value,p=$('w-pass').value;
-  if(!s){toast('请先扫描并选择网络','err');return}
-  if(p.length&&(p.length<8||p.length>63)){toast('WiFi 密码应为 8-63 位（开放网络留空）','err');return}
-  toast('正在连接 '+s+'，热点保持开启，请稍候…','ok');
+  if(!s){toast('Scan and choose a network first','err');return}
+  if(p.length&&(p.length<8||p.length>63)){toast('Wi-Fi password must be 8-63 characters (empty for open networks)','err');return}
+  toast('Connecting to '+s+'; the hotspot stays on, please wait…','ok');
   post('/api/wifi/connect','ssid='+encodeURIComponent(s)+'&password='+encodeURIComponent(p))
   .then(function(d){
-    if(!d.success){toast(d.error||'连接请求失败','err');return}
+    if(!d.success){toast(d.error||'Connect request failed','err');return}
     var t0=Date.now();
     (function poll(){
       fetch('/api/wifi/connect-state',{credentials:'same-origin'}).then(function(r){return r.json()})
       .then(function(c){
         if(c.state===2){
-          toast('连接成功，新 IP: '+c.ip+'。请把手机/电脑连回 '+c.ssid+'，再打开 http://'+c.ip,'ok');
+          toast('Connected, new IP: '+c.ip+'. Switch your phone/PC back to '+c.ssid+' and open http://'+c.ip,'ok');
           var w=$('w-ip'); if(w) w.textContent=c.ip;
           return;
         }
-        if(c.state===3){toast('连接失败：密码错误或信号太弱，原配置未改动','err');return}
-        if(Date.now()-t0<40000) setTimeout(poll,1500); else toast('连接超时，请重试','err');
+        if(c.state===3){toast('Connection failed: wrong password or weak signal. Old settings kept','err');return}
+        if(Date.now()-t0<40000) setTimeout(poll,1500); else toast('Connection timed out, please retry','err');
       }).catch(function(){ if(Date.now()-t0<40000) setTimeout(poll,2000);
-        else toast('和设备的连接断了：如果它已换到新 WiFi，请连到该网络后访问 http://printserver.local','err'); });
+        else toast('Lost contact with the device: if it moved to the new Wi-Fi, join that network and open http://'+($('cfg-name').value||'printserver')+'.local','err'); });
     })();
-  }).catch(function(){toast('请求失败，请检查是否仍连着设备热点','err')});
+  }).catch(function(){toast('Request failed; are you still on the device hotspot?','err')});
 }
-function restart(){ if(confirm('确定重启设备？')){post('/api/restart','').then(function(){
-  toast('重启中…','ok');setTimeout(function(){location.reload()},11000)});} }
+function restart(){ if(confirm('Restart the device?')){post('/api/restart','').then(function(){
+  toast('Restarting…','ok');setTimeout(function(){location.reload()},11000)});} }
 function factoryReset(){
-  if(!confirm('恢复出厂会清除 WiFi 配置和管理员密码，之后需要重新配网。确定继续？')) return;
-  if(!confirm('再确认一次：真的要恢复出厂设置吗？')) return;
+  if(!confirm('Factory reset clears Wi-Fi, the admin password, the server name and feature switches. Continue?')) return;
+  if(!confirm('Really reset to factory settings?')) return;
   post('/api/factory-reset','').then(function(){
-    toast('正在清除并重启…','ok');setTimeout(function(){location.reload()},11000)});
+    toast('Clearing and restarting…','ok');setTimeout(function(){location.reload()},11000)});
 }
 function testPage(){post('/api/testpage','').then(function(d){
-  toast(d.pending?'已提交，设备空闲时执行':'已提交','ok')})}
+  toast(d.pending?'Queued, runs when the device is idle':'Queued','ok')})}
 function prnReset(){post('/api/printer/reset','').then(function(d){
-  toast(d.pending?'已提交，设备空闲时执行':'已提交','ok')})}
+  toast(d.pending?'Queued, runs when the device is idle':'Queued','ok')})}
 
 function doOta(){
   var fi=$('fw-file');
-  if(!fi.files||!fi.files[0]){msg('请先选择 .bin 固件文件','#f87171');return}
+  if(!fi.files||!fi.files[0]){msg('Choose a .bin firmware file first','#f87171');return}
   var pw=$('fw-pw').value;
   var fd=new FormData();
-  // OTA 密码放进 multipart 表单字段，不拼进 URL，避免出现在浏览器历史/日志里。
-  // 必须放在 firmware 字段之前：WebServer 的 multipart 解析器按流顺序处理，
-  // 鉴权要在文件内容开始写入前就能读到。
+  // OTA password goes in the multipart form, not the URL (keeps it out of history/logs).
+  // It must come before the firmware field: the server parses multipart in stream order
+  // and checks auth before writing the file.
   if(pw)fd.append('pw',pw);
   fd.append('firmware',fi.files[0],fi.files[0].name);
   var x=new XMLHttpRequest();x.open('POST','/api/ota',true);x.withCredentials=true;
   x.upload.onprogress=function(e){if(e.lengthComputable){
-    var p=Math.round(e.loaded*100/e.total);$('fw-bar').style.width=p+'%';msg('上传中 '+p+'%','#93a2bd')}};
+    var p=Math.round(e.loaded*100/e.total);$('fw-bar').style.width=p+'%';msg('Uploading '+p+'%','#93a2bd')}};
   x.onload=function(){
     var ok=false,em='';
     try{var j=JSON.parse(x.responseText);ok=j.success;em=j.error||''}catch(e){em=x.responseText}
-    if(ok){msg('上传成功，设备正在重启，约 15 秒后自动刷新','#34d399');
+    if(ok){msg('Upload done, the device is restarting; this page reloads in about 15 s','#34d399');
       setTimeout(function(){location.reload()},15000)}
-    else{msg('升级失败：'+em,'#f87171');$('fw-bar').style.width='0%'}
+    else{msg('Update failed: '+em,'#f87171');$('fw-bar').style.width='0%'}
   };
-  x.onerror=function(){msg('网络错误','#f87171')};
+  x.onerror=function(){msg('Network error','#f87171')};
   x.send(fd);
-  msg('开始上传…','#93a2bd');
+  msg('Starting upload…','#93a2bd');
 }
 function msg(t,c){var e=$('fw-msg');e.textContent=t;e.style.color=c}
+function otaUrl(){
+  var u=$('fw-url').value.trim(),m=$('fw-url-msg');
+  if(u.indexOf('https://')!==0){m.textContent='URL must start with https://';m.style.color='#f87171';return}
+  if(!confirm('Download and install firmware from this URL?')) return;
+  m.textContent='Downloading and flashing, do not power off…';m.style.color='#93a2bd';
+  post('/api/ota/url','url='+encodeURIComponent(u)).then(function(d){
+    if(d.success){m.textContent='Update done, restarting; this page reloads in about 15 s';m.style.color='#34d399';
+      setTimeout(function(){location.reload()},15000)}
+    else if(!d.fail){m.textContent='Update failed: '+(d.error||'unknown error');m.style.color='#f87171'}
+  }).catch(function(){m.textContent='Lost connection during update; check the version after a minute';m.style.color='#fbbf24'});
+}
 
 $('lgPass').addEventListener('keydown',function(e){if(e.key==='Enter')doLogin()});
 pollAuth().then(function(){refresh()});
@@ -1155,8 +1361,13 @@ void WebUI::_handleOtaUpload() {
     // 1) 必须已登录，且不是出厂默认密码（默认密码刷机 = 形同虚设）
     if (!_reqToken().length() || !_auth.validate(_reqToken()) || !_auth.hasCustomPassword()) {
       _otaRejected = true;
-      _otaError = "未登录或仍在使用出厂默认密码";
-      Serial.println("[OTA] 拒绝：鉴权未通过");
+      _otaError = "Not logged in, or the factory default password is still in use";
+      Serial.println("[OTA] Rejected: not authorized");
+      return;
+    }
+    if (!g_feat.ota) {
+      _otaRejected = true;
+      _otaError = "OTA is disabled in Settings";
       return;
     }
 
@@ -1165,19 +1376,19 @@ void WebUI::_handleOtaUpload() {
     if (strlen(OTA_PASSWORD) > 0) {
       if (_server.arg("pw") != String(OTA_PASSWORD)) {
         _otaRejected = true;
-        _otaError = "密码错误";
-        Serial.println("[OTA] 拒绝：密码错误");
+        _otaError = "Wrong OTA password";
+        Serial.println("[OTA] Rejected: wrong password");
         return;
       }
     }
 
-    Serial.printf("[OTA] 开始写入: %s\n", up.filename.c_str());
+    Serial.printf("[OTA] Writing: %s\n", up.filename.c_str());
 
     // 写 flash 前先把打印任务挂起，避免 USB 主机在 flash 操作期间活动导致崩溃
     otaSuspendPrintTask();
 
     if (!Update.begin(UPDATE_SIZE_UNKNOWN, U_FLASH)) {
-      _otaError = "Update.begin 失败（分区表不支持 OTA？）";
+      _otaError = "Update.begin failed (partition table without OTA?)";
       Update.printError(Serial);
       otaResumePrintTask();
     }
@@ -1190,7 +1401,7 @@ void WebUI::_handleOtaUpload() {
     // 整个上传过程都挡住了 loop()，这里必须喂狗，否则 WDT 会在中途把板子 reset
     esp_task_wdt_reset();
     if (Update.write(up.buf, up.currentSize) != up.currentSize) {
-      _otaError = "写入 flash 失败";
+      _otaError = "Flash write failed";
       Update.printError(Serial);
       otaResumePrintTask();
     }
@@ -1199,11 +1410,11 @@ void WebUI::_handleOtaUpload() {
 
   if (up.status == UPLOAD_FILE_END) {
     if (!Update.end(true)) {
-      _otaError = "固件校验/结束失败";
+      _otaError = "Firmware verify/finish failed";
       Update.printError(Serial);
       otaResumePrintTask();
     } else {
-      Serial.println("[OTA] 写入完成");
+      Serial.println("[OTA] Write complete");
       // 成功路径目前紧接着会在 _handleOta() 里 ESP.restart()，理论上不恢复也不影响，
       // 这里仍然补上以保持状态对称：万一以后成功路径不再立即重启，不会漏恢复打印任务。
       otaResumePrintTask();
@@ -1213,7 +1424,7 @@ void WebUI::_handleOtaUpload() {
 
   if (up.status == UPLOAD_FILE_ABORTED) {
     Update.abort();
-    _otaError = "上传被中断";
+    _otaError = "Upload interrupted";
     otaResumePrintTask();
   }
 }
@@ -1222,7 +1433,7 @@ void WebUI::_handleOta() {
   // v2.9.7：鉴权只在上传回调的 FILE_START 里做；不带文件的 POST 根本不会进回调，
   // 旧版会直接回 success 并重启 → 局域网内任何人都能无限重启设备。
   if (!_otaRejected && !_otaError.length() && !Update.isFinished()) {
-    _otaError = "没有收到固件文件";
+    _otaError = "No firmware file received";
   }
   if (_otaRejected || _otaError.length()) {
     otaResumePrintTask();

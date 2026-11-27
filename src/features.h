@@ -1,0 +1,52 @@
+#ifndef FEATURES_H
+#define FEATURES_H
+// Feature switches set from the admin page, stored in NVS, applied at boot (change = reboot).
+// The admin web page and the fallback/setup AP are intentionally NOT switchable,
+// so a bad setting can never lock the user out.
+#include <Preferences.h>
+#include "config.h"
+
+struct Features {
+  bool mdns    = true;   // mDNS / AirPrint advertising
+  bool wifiweb = true;   // Wi-Fi scan/connect from the web page (always allowed in setup AP mode)
+  bool ota     = true;   // ArduinoOTA (espota) + web upload + update from HTTPS URL
+  bool ipp     = true;   // IPP server :631
+  bool usbip   = true;   // USB/IP server :3240 (no auth! only for Linux CUPS hosts)
+  bool history = true;   // job history on the overview page
+};
+
+extern Features g_feat;
+
+inline void featuresLoad() {
+  Preferences p;
+  p.begin(NVS_NAMESPACE, true);
+  g_feat.mdns    = p.getBool("f_mdns", true);
+  g_feat.wifiweb = p.getBool("f_wifiweb", true);
+  g_feat.ota     = p.getBool("f_ota", true);
+  g_feat.ipp     = p.getBool("f_ipp", true);
+  g_feat.usbip   = p.getBool("f_usbip", true);
+  g_feat.history = p.getBool("f_hist", true);
+  p.end();
+}
+
+inline void featuresSave(const Features& f) {
+  Preferences p;
+  p.begin(NVS_NAMESPACE, false);
+  p.putBool("f_mdns", f.mdns);
+  p.putBool("f_wifiweb", f.wifiweb);
+  p.putBool("f_ota", f.ota);
+  p.putBool("f_ipp", f.ipp);
+  p.putBool("f_usbip", f.usbip);
+  p.putBool("f_hist", f.history);
+  p.end();
+}
+
+// Server name lives under the key WiFiManager already reads at boot (NVS_KEY_HOSTNAME).
+inline void serverNameSave(const String& name) {
+  Preferences p;
+  p.begin(NVS_NAMESPACE, false);
+  p.putString(NVS_KEY_HOSTNAME, name);
+  p.end();
+}
+
+#endif // FEATURES_H

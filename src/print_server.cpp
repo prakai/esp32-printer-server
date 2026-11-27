@@ -1,4 +1,5 @@
 #include "print_server.h"
+#include "features.h"
 // v2.6.3：优雅关闭 TCP 连接需要 shutdown(SHUT_WR)。NetworkClient 没暴露 shutdown()，
 // 但 fd() 是 public 的，直接对底层 socket 调用 lwIP 即可。
 #include <lwip/sockets.h>
@@ -31,20 +32,20 @@ bool PrintServer::begin() {
   if (_buffer == nullptr) {
     _bufferSize = 8192;
     _buffer = (uint8_t*)malloc(_bufferSize);
-    Serial.println("[Print] PSRAM 不可用，改用 8KB 缓冲");
+    Serial.println("[Print] PSRAM unavailable, using 8KB buffer");
   } else {
-    Serial.printf("[Print] PSRAM 缓冲 %u KB\n", (unsigned)(_bufferSize / 1024));
+    Serial.printf("[Print] PSRAM buffer %u KB\n", (unsigned)(_bufferSize / 1024));
   }
   if (_rxScratch == nullptr) _rxScratch = (uint8_t*)malloc(RX_SCRATCH);
 
   if (_buffer == nullptr) {
-    Serial.println("[Print] 缓冲区分配失败");
+    Serial.println("[Print] Buffer allocation failed");
     return false;
   }
 
   _server.begin();
   _server.setNoDelay(true);
-  Serial.printf("[Print] Raw Socket 已监听 :%d\n", RAW_SOCKET_PORT);
+  Serial.printf("[Print] Raw Socket listening on :%d\n", RAW_SOCKET_PORT);
   return true;
 }
 
@@ -125,8 +126,30 @@ bool PrintServer::beginExternalJob(const char* clientIP) {
   _currentJob.clientIP[sizeof(_currentJob.clientIP) - 1] = 0;
   _lastActivityMs = millis();
   _lastSentMs     = millis();
-  Serial.printf("[Print] IPP 作业占用通道，来自 %s\n", _currentJob.clientIP);
+  Serial.printf("[Print] IPP job holds the channel, from %s\n", _currentJob.clientIP);
   return true;
+}
+
+void PrintServer::_recordJob(bool ok, size_t bytes, unsigned long ms) {
+  if (!g_feat.history) return;
+  JobRecord r = {};
+  r.endUptimeS = millis() / 1000;
+  r.bytes      = bytes;
+  r.durationMs = ms;
+  r.ok         = ok;
+  strncpy(r.client, _currentJob.clientIP, sizeof(r.client) - 1);
+  strncpy(r.proto, _extJobActive ? "IPP" : "RAW", sizeof(r.proto) - 1);
+  portENTER_CRITICAL(&_histMux);
+  _history.add(r);
+  portEXIT_CRITICAL(&_histMux);
+}
+
+size_t PrintServer::getHistory(JobRecord* out, size_t max) {
+  portENTER_CRITICAL(&_histMux);
+  size_t n = _history.count() < max ? _history.count() : max;
+  for (size_t i = 0; i < n; i++) out[i] = _history.at(i);
+  portEXIT_CRITICAL(&_histMux);
+  return n;
 }
 
 void PrintServer::endExternalJob(bool success, size_t bytes) {
@@ -138,20 +161,21 @@ void PrintServer::endExternalJob(bool success, size_t bytes) {
     _totalJobs++;
     _totalBytes += bytes;
     snprintf(_lastJob, sizeof(_lastJob),
-             "已完成 %.1f KB，用时 %.1f 秒，来自 %s（IPP）",
+             "Completed %.1f KB in %.1f s, from %s (IPP)",
              bytes / 1024.0, ms / 1000.0, _currentJob.clientIP);
   } else {
     _failedJobs++;
-    snprintf(_lastJob, sizeof(_lastJob), "失败：IPP 作业中断（%s）",
+    snprintf(_lastJob, sizeof(_lastJob), "Failed: IPP job interrupted (%s)",
              _currentJob.clientIP);
   }
+  _recordJob(success, bytes, ms);
   // 顺序：先 active=false 再放通道。反过来的话打印任务会在中间窗口里
   // 把这份 IPP 作业当成 :9100 作业"完成"一次（多记一单、可能多走一张纸）。
   portENTER_CRITICAL(&_chanMux);
   _currentJob.active = false;
   _extJobActive = false;
   portEXIT_CRITICAL(&_chanMux);
-  Serial.printf("[Print] IPP 作业结束: %s\n", _lastJob);
+  Serial.printf("[Print] IPP job finished: %s\n", _lastJob);
 }
 
 // ---------------------------------------------------------------
@@ -179,20 +203,20 @@ void PrintServer::_runPendingOps() {
       _testPageOp.state = ok ? OP_OK : OP_FAIL;
       xSemaphoreGive(_opLock);
     }
-    Serial.printf("[Print] 异步测试页：%s\n", m.c_str());
+    Serial.printf("[Print] Async test page: %s\n", m.c_str());
   }
 
   if (doReset) {
     bool ok = _printer.softReset();
-    String m = ok ? String("打印机已软复位")
+    String m = ok ? String("Printer soft reset done")
                   : (_printer.getLastError().length() ? _printer.getLastError()
-                                                      : String("复位失败"));
+                                                      : String("Reset failed"));
     if (_opLock && xSemaphoreTake(_opLock, pdMS_TO_TICKS(50)) == pdTRUE) {
       _resetOp.msg   = m;
       _resetOp.state = ok ? OP_OK : OP_FAIL;
       xSemaphoreGive(_opLock);
     }
-    Serial.printf("[Print] 异步复位：%s\n", m.c_str());
+    Serial.printf("[Print] Async reset: %s\n", m.c_str());
   }
 }
 
@@ -206,10 +230,10 @@ void PrintServer::onNetworkUp() {
 
 void PrintServer::_doNetworkUp() {
   if (_clientAlive()) { _client.stop(); _closeSentMs = 0; }   // 链路已断，发 FIN 没意义
-  if (_currentJob.active && !_extJobActive) _abortJob("WiFi 重新连接");
+  if (_currentJob.active && !_extJobActive) _abortJob("WiFi reconnected");
   _server.begin();
   _server.setNoDelay(true);
-  Serial.println("[Print] 网络恢复，已重启 :9100 监听");
+  Serial.println("[Print] Network restored, :9100 listener restarted");
 }
 
 void PrintServer::task() {
@@ -238,8 +262,8 @@ void PrintServer::task() {
     unsigned long noTx   = now - _lastSentMs;
     unsigned long durat  = now - _currentJob.startTime;
     if (_currentJob.bytesReceived == 0 && idle > JOB_NODATA_TIMEOUT_MS) {
-      Serial.printf("[Print] 空连接超时（%lus 未收到数据），强制断开\n", idle / 1000);
-      _abortJob("连接后未收到数据（空连接超时）");
+      Serial.printf("[Print] Idle connection timeout (no data for %lus), forcing disconnect\n", idle / 1000);
+      _abortJob("No data received after connect (idle connection timeout)");
     } else if (_currentJob.bytesReceived > 0 &&
                _currentJob.bytesSent == _currentJob.bytesReceived &&
                !_client.available() && idle > JOB_DATA_IDLE_END_MS) {
@@ -252,22 +276,22 @@ void PrintServer::task() {
       // 在对端已 shutdown(SHUT_WR) 的半关闭连接上等不到那个 false，
       // 作业就会一直 active 挂死 —— 实测固件 0.57 秒就记账完成、客户端 45 秒收不到 FIN，
       // Windows 因此认为作业未完成，后续任务全部堆在队列里。
-      Serial.printf("[Print] 数据已全量下发，TCP 静默 %lums，正常结束作业\n", idle);
+      Serial.printf("[Print] All data delivered, TCP quiet for %lums, finishing job normally\n", idle);
       _finishJobSuccess();
     } else if (idle > JOB_IDLE_TIMEOUT_MS) {
-      Serial.printf("[Print] 作业空闲超时（%lus 无收发），强制结束\n", idle / 1000);
-      _abortJob("作业空闲超时");
+      Serial.printf("[Print] Job idle timeout (no traffic for %lus), forcing end\n", idle / 1000);
+      _abortJob("Job idle timeout");
     } else if (noTx > JOB_TX_STALL_MS) {
       // 通道看门狗：作业还挂着，但迟迟送不进打印机 —— 打印机多半已经"叫不应"。
       // 必须放弃并释放连接槽，否则这台机器会被反复重试的客户端持续占用，
       // 其他人发过来的打印永远排不上队。
-      Serial.printf("[Print] 下发停滞 %lus（收 %u / 发 %u），判定打印机失联，放弃本作业\n",
+      Serial.printf("[Print] Send stalled for %lus (rx %u / tx %u), printer considered lost, abandoning job\n",
                     noTx / 1000, (unsigned)_currentJob.bytesReceived,
                     (unsigned)_currentJob.bytesSent);
-      _abortJob("打印机长时间未接收数据");
+      _abortJob("Printer has not accepted data for a long time");
     } else if (durat > JOB_MAX_DURATION_MS) {
-      Serial.printf("[Print] 作业超过 %lus 仍未结束，强制回收\n", durat / 1000);
-      _abortJob("单作业超时（可能被异常客户端占用）");
+      Serial.printf("[Print] Job still running after %lus, forcing cleanup\n", durat / 1000);
+      _abortJob("Job timeout (possibly held by a misbehaving client)");
     }
   }
 
@@ -285,7 +309,7 @@ void PrintServer::task() {
     if (_clientAlive() && _finStage == FIN_IDLE && _closeSentMs == 0 && !_extJobActive) {
       WiFiClient rejected = _server.accept();
       _rejectedCount++;
-      Serial.printf("[Print] 打印机忙，拒绝来自 %s 的连接（累计拒绝 %u 次）\n",
+      Serial.printf("[Print] Printer busy, rejecting connection from %s (rejected %u total)\n",
                     rejected.remoteIP().toString().c_str(), (unsigned)_rejectedCount);
       rejected.stop();
     } else {
@@ -297,7 +321,7 @@ void PrintServer::task() {
         // 直接拒绝这次连接，别抢通道
         WiFiClient rejected = _server.accept();
         _rejectedCount++;
-        Serial.printf("[Print] IPP 作业进行中，拒绝来自 %s 的连接（累计拒绝 %u 次）\n",
+        Serial.printf("[Print] IPP job in progress, rejecting connection from %s (rejected %u total)\n",
                       rejected.remoteIP().toString().c_str(), (unsigned)_rejectedCount);
         rejected.stop();
         return;
@@ -313,7 +337,7 @@ void PrintServer::task() {
         if (_clientAlive()) _client.stop();
         _closeSentMs = 0;
         _finStage = FIN_IDLE;
-        Serial.println("[Print] 新作业到达，收尾提前结束");
+        Serial.println("[Print] New job arrived, ending wrap-up early");
       }
       // v2.9.7：用临界区原子地占通道，防止 IPP 任务在"检查"和"置位"之间插进来
       bool chanFree, wasActive;
@@ -348,7 +372,7 @@ void PrintServer::task() {
           // 清掉上一个（可能中断的）作业残留状态，避免半截光栅数据污染本次打印导致错位。
           _resetPrinter();
         }
-        Serial.printf("[Print] 新作业，来自 %s\n", _currentJob.clientIP);
+        Serial.printf("[Print] New job from %s\n", _currentJob.clientIP);
       }
     }
   }
@@ -384,9 +408,10 @@ void PrintServer::task() {
       _lastJobMs = ms;
       _failedJobs++;
       snprintf(_lastJob, sizeof(_lastJob),
-               "失败：连接中断（收 %u / 发 %u 字节）",
+               "Failed: connection interrupted (rx %u / tx %u bytes)",
                (unsigned)_currentJob.bytesReceived, (unsigned)_currentJob.bytesSent);
-      Serial.printf("[Print] 作业结束: %s\n", _lastJob);
+      Serial.printf("[Print] Job finished: %s\n", _lastJob);
+      _recordJob(false, _currentJob.bytesReceived, ms);
       _currentJob.active = false;
       // 同理：打印机里留了半截数据，先自愈再复位，别让它卡到要人工断电。
       _printer.recover();
@@ -410,10 +435,11 @@ void PrintServer::_finishJobSuccess() {
   unsigned long ms = millis() - _currentJob.startTime;
   _lastJobMs = ms;
   snprintf(_lastJob, sizeof(_lastJob),
-           "已完成 %.1f KB，用时 %.1f 秒，来自 %s",
+           "Completed %.1f KB in %.1f s, from %s",
            _currentJob.bytesReceived / 1024.0, ms / 1000.0, _currentJob.clientIP);
   _totalJobs++;
   _totalBytes += _currentJob.bytesReceived;
+  _recordJob(true, _currentJob.bytesReceived, ms);
   _currentJob.active = false;
 
   // 只做"要不要补 FF"的决策。真正补发 + 回读等待 + 发 FIN + 关连接
@@ -430,12 +456,12 @@ void PrintServer::_finishJobSuccess() {
       needFf = _printer.wantsFormfeed() && !_jobSelfTerminated();
     }
     if (!needFf) {
-      Serial.println(tp == TAIL_NONE ? "[Print] 跳过收尾补发：机型库策略 TAIL_NONE"
-                                     : "[Print] 跳过收尾补发：驱动已自收尾");
+      Serial.println(tp == TAIL_NONE ? "[Print] Skipping tail resend: printer DB policy TAIL_NONE"
+                                     : "[Print] Skipping tail resend: driver already finishes the job itself");
     }
   }
 
-  Serial.printf("[Print] 作业结束: %s\n", _lastJob);
+  Serial.printf("[Print] Job finished: %s\n", _lastJob);
 
   if (_clientAlive()) {
     _startFinish(needFf);          // 走状态机：回读 → 补 FF → 发 FIN → 释放
@@ -490,9 +516,9 @@ void PrintServer::_handleClient() {
       dropped += _client.read(_buffer, szmin((size_t)_client.available(), _bufferSize));
     }
     if (dropped) {
-      Serial.printf("[Print] 打印机未连接，丢弃 %u 字节\n", (unsigned)dropped);
+      Serial.printf("[Print] Printer not connected, dropping %u bytes\n", (unsigned)dropped);
     }
-    _abortJob("打印机未连接");
+    _abortJob("Printer not connected");
     return;
   }
 
@@ -518,7 +544,7 @@ void PrintServer::_handleClient() {
     } else {
       // 发送失败：终止本作业并复位打印机，绝不能把后半截残流继续塞给打印机，
       // 否则打印机状态机错位，重试时新作业被当成旧像素吞掉 → 错位 / 重影。
-      _abortJob("USB 发送错误 - " + _printer.getLastError());
+      _abortJob("USB send error - " + _printer.getLastError());
       return;
     }
 
@@ -613,7 +639,8 @@ void PrintServer::_resetPrinter() {
 void PrintServer::_abortJob(const String& reason) {
   if (_currentJob.active) {
     _failedJobs++;
-    snprintf(_lastJob, sizeof(_lastJob), "失败：%s", reason.c_str());
+    snprintf(_lastJob, sizeof(_lastJob), "Failed: %s", reason.c_str());
+    _recordJob(false, _currentJob.bytesReceived, millis() - _currentJob.startTime);
   }
   // 作业被掐断 = 打印机里还留着半截数据流。不主动收尸的话它会一直 NAK 批量 OUT，
   // 下一个作业照样打不进去 —— 过去只能让用户拔电。先自愈，再补复位序列。
@@ -680,7 +707,7 @@ void PrintServer::_runFinish() {
         // 短超时：FF 是控制性写入，走纸慢时打印机可能 NAK 数秒，但绝不能
         // 为此把 task() 堵住 30 秒 —— 那会让 :9100 停摆（v2.6.1 的教训）。
         _printer.sendData(&ff, 1, CTRL_WRITE_TIMEOUT_MS);
-        Serial.println("[Print] 补发换页符（作业未自收尾 / 机型库要求）");
+        Serial.println("[Print] Resending form feed (job did not finish itself / printer DB requires it)");
       }
       _finStartMs = millis();
       _finStage   = FIN_SHUT_WR;
@@ -707,7 +734,7 @@ void PrintServer::_runFinish() {
       if (elapsed >= FIN_RELEASE_MS + 150) {
         _releaseClientIfDue();
         _finStage = FIN_IDLE;
-        Serial.println("[Print] 收尾完成，连接已释放");
+        Serial.println("[Print] Wrap-up done, connection released");
       }
       break;
     }
@@ -732,7 +759,7 @@ void PrintServer::_closeClient() {
   if (fd < 0) { _closeSentMs = 0; return; }
   if (_closeSentMs == 0) {
     lwip_shutdown(fd, SHUT_WR);       // 发 FIN
-    Serial.printf("[Print] 已发 FIN（fd=%d），%lums 后释放\n", fd,
+    Serial.printf("[Print] FIN sent (fd=%d), releasing in %lums\n", fd,
                   (unsigned long)FIN_RELEASE_MS);
     _closeSentMs = millis();
   }
@@ -748,7 +775,7 @@ void PrintServer::_releaseClientIfDue() {
 
 bool PrintServer::printTestPage() {
   if (_printer.getState() == PRINTER_DISCONNECTED) {
-    snprintf(_lastJob, sizeof(_lastJob), "失败：打印机未连接");
+    snprintf(_lastJob, sizeof(_lastJob), "Failed: printer not connected");
     return false;
   }
 
@@ -757,7 +784,7 @@ bool PrintServer::printTestPage() {
   // 后面所有作业都进不来，只能人工断电。所以这类机器直接拒绝，一个字节都不发。
   if (!_printer.textTestPageSupported()) {
     snprintf(_lastJob, sizeof(_lastJob),
-             "已拒绝：本机是主机型打印机，不认纯文本测试页（请用电脑打印来验证链路）");
+             "Refused: this is a host-based printer and does not accept plain-text test pages (print from a computer to verify the link)");
     return false;
   }
 
@@ -771,23 +798,23 @@ bool PrintServer::printTestPage() {
   body += "\r\n";
   body += "     ESP32-S3 WiFi Print Server\r\n";
   body += "     ==========================\r\n\r\n";
-  body += "  固件版本 : " + String(FW_VERSION) + "\r\n";
-  body += "  IP 地址  : " + WiFi.localIP().toString() + "\r\n";
-  body += "  运行时长 : " + String(millis() / 1000) + " 秒\r\n";
-  body += "  打印机   : " + pi.mfg + " " + pi.mdl + "\r\n";
-  body += "  命令语言 : " + (pi.cmd.length() ? pi.cmd : String("(未知)")) + "\r\n";
-  body += "  端口状态 : " + _printer.getStatusText() + "\r\n";
-  body += "  设备 ID  : " + (pi.deviceId.length() ? pi.deviceId : String("(无)")) + "\r\n";
-  body += "\r\n  如果你能看到这段文字，说明整条链路完全正常。\r\n";
+  body += "  Firmware   : " + String(FW_VERSION) + "\r\n";
+  body += "  IP address : " + WiFi.localIP().toString() + "\r\n";
+  body += "  Uptime     : " + String(millis() / 1000) + " s\r\n";
+  body += "  Printer    : " + pi.mfg + " " + pi.mdl + "\r\n";
+  body += "  Cmd lang   : " + (pi.cmd.length() ? pi.cmd : String("(unknown)")) + "\r\n";
+  body += "  Port state : " + _printer.getStatusText() + "\r\n";
+  body += "  Device ID  : " + (pi.deviceId.length() ? pi.deviceId : String("(none)")) + "\r\n";
+  body += "\r\n  If you can read this text, the whole print path works.\r\n";
   body += "\r\n\r\n\r\n";
   body += "\x0C";   // 走纸换页
 
   int sent = _printer.sendData((const uint8_t*)body.c_str(), body.length());
   if (sent > 0) {
-    snprintf(_lastJob, sizeof(_lastJob), "已打印测试页（%u 字节）", (unsigned)sent);
+    snprintf(_lastJob, sizeof(_lastJob), "Test page printed (%u bytes)", (unsigned)sent);
     return true;
   }
   _failedJobs++;
-  snprintf(_lastJob, sizeof(_lastJob), "测试页发送失败 - %s", _printer.getLastError().c_str());
+  snprintf(_lastJob, sizeof(_lastJob), "Test page send failed - %s", _printer.getLastError().c_str());
   return false;
 }

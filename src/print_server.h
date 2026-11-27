@@ -7,6 +7,7 @@
 #include <freertos/semphr.h>
 #include "usb_printer.h"
 #include "config.h"
+#include "job_history.h"
 
 // 注意 clientIP / 最后一笔作业描述都是定长 char[] 而不是 String：
 // v2.5.0 起 PrintServer 跑在独立任务上，这些字段会被 Web 线程同时读，
@@ -78,6 +79,10 @@ public:
   void endExternalJob(bool success, size_t bytes);
   bool externalJobActive() const { return _extJobActive; }
 
+  static const size_t HISTORY_LEN = 20;
+  // Copies up to `max` records (newest first) under a lock; returns how many.
+  size_t getHistory(JobRecord* out, size_t max);
+
 private:
   struct OpSlot {
     volatile OpState state;
@@ -130,6 +135,10 @@ private:
   volatile bool _netUpReq = false;        // onNetworkUp() 只置位，打印任务里执行
   portMUX_TYPE  _chanMux = portMUX_INITIALIZER_UNLOCKED;   // 打印通道占用的原子检查
   void _doNetworkUp();
+
+  JobHistory<HISTORY_LEN> _history;
+  portMUX_TYPE  _histMux = portMUX_INITIALIZER_UNLOCKED;   // print/IPP tasks write, web loop reads
+  void _recordJob(bool ok, size_t bytes, unsigned long ms);
 
   void _handleClient();
   // 把打印机回吐的数据搬回 TCP（双向支持）：Windows 轮询状态、PJL 查询、缺纸卡纸告警都走这条路
