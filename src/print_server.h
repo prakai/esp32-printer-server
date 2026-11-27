@@ -9,23 +9,23 @@
 #include "config.h"
 #include "job_history.h"
 
-// 注意 clientIP / 最后一笔作业描述都是定长 char[] 而不是 String：
-// v2.5.0 起 PrintServer 跑在独立任务上，这些字段会被 Web 线程同时读，
-// String 的并发拷贝会踩到正在重分配的缓冲区，直接把板子打挂。
-// POD 字段并发读写最多导致读数偶尔不一致（状态页看得出来一点偏差），无 crash 风险。
+// Note that clientIP / last job description are fixed-length char[] rather than String:
+// since v2.5.0 PrintServer runs in its own task, and these fields are read concurrently by the Web thread;
+// concurrent String copies would touch a buffer being reallocated and crash the board.
+// Concurrent read/write of POD fields at worst gives occasionally inconsistent readings (a slight deviation on the status page), no crash risk.
 struct PrintJob {
   bool         active;
   size_t       bytesReceived;
   size_t       bytesSent;
-  size_t       bytesReturned;  // 打印机经 Bulk IN 回吐、已写回客户端的字节数
+  size_t       bytesReturned;  // bytes the printer returned via Bulk IN and written back to the client
   unsigned long startTime;
   char         clientIP[16];
 };
 
-// 由网页触发、但必须放到打印任务里执行的操作（它们会阻塞，不能卡住 Web）
+// Operations triggered from the web that must run in the print task (they block and must not stall the Web)
 enum OpState {
-  OP_IDLE    = 0,   // 没人请求过
-  OP_PENDING = 1,   // 已提交，等待打印任务处理
+  OP_IDLE    = 0,   // never requested
+  OP_PENDING = 1,   // submitted, waiting for the print task to handle it
   OP_OK      = 2,
   OP_FAIL    = 3
 };
@@ -37,13 +37,13 @@ public:
   bool begin();
   void task();
 
-  // 打印一张纯文本测试页（任何打印机都能打）
+  // Print a plain-text test page (any printer can print it)
   bool printTestPage();
 
   PrintJob  getCurrentJob() const { return _currentJob; }
-  // 上一份作业的开头/结尾字节（十六进制，排障用）：
-  // 开头能看出是什么语言（%PDF=PCLm、@PJL=PJL 系、%!PS=PostScript、ESC @=ESC/P），
-  // 结尾能看出驱动有没有自己收尾。
+  // Head/tail bytes of the previous job (hex, for troubleshooting):
+  // the head shows the language (%PDF=PCLm, @PJL=PJL family, %!PS=PostScript, ESC @=ESC/P),
+  // the tail shows whether the driver finished the job itself.
   String    getJobTailHex() const;
   String    getJobHeadHex() const;
   uint32_t  getTotalJobs() const { return _totalJobs; }
@@ -53,12 +53,12 @@ public:
   unsigned long getLastJobMs() const { return _lastJobMs; }
   uint32_t  getRejectedCount() const { return _rejectedCount; }
 
-  // --- 网页触发的异步操作 ---
-  // 测试页 / 软复位都会走usb 控制或批量传输，打印机不应答时能阻塞几十秒。
-  // 以前直接在 Web handler 里同步调用，一次测试页就能把管理页卡死。
-  // 现在只置个标志，真正的动作由打印任务执行，网页立刻返回。
-  // 注意：这些 getter 会在 Web 线程被调用，而状态是在打印线程里改的，
-  // 所以必须用锁保护（String 的并发拷贝会直接崩），见 print_server.cpp。
+  // --- Async operations triggered from the web ---
+  // Test page / soft reset use USB control or bulk transfers and can block for tens of seconds if the printer does not respond.
+  // They used to be called synchronously in the Web handler; a single test page could freeze the admin page.
+  // Now only a flag is set, the actual action is done by the print task, and the web returns immediately.
+  // Note: these getters are called on the Web thread while the state is changed on the print thread,
+  // so they must be lock-protected (concurrent String copies crash outright), see print_server.cpp.
   void    requestTestPage();
   void    requestPrinterReset();
   OpState testPageState();
@@ -66,15 +66,15 @@ public:
   OpState resetState();
   String  resetMsg();
 
-  // WiFi 重新连上时调用：重新起监听、丢掉半死的旧连接
+  // Call when WiFi reconnects: restart the listener, drop half-dead old connections
   void onNetworkUp();
 
-  // --- IPP / AirPrint 通路（v2.7.0）---
-  // IPP 的 Print-Job 要"边收边转"，不能在 PrintServer 的作业缓冲里攒完再发
-  // （一张 A4 彩色光栅几 MB，S3 只有 2MB PSRAM，攒不下）。
-  // 所以 IPP 侧直接调 UsbPrinter::sendData() 转发，
-  // 由这里负责**通道互斥**：占用期间 :9100 的新连接要被拒绝，
-  // 且本任务的作业计时/记账让位给 IPP 作业。
+  // --- IPP / AirPrint path (v2.7.0) ---
+  // IPP Print-Job must be "forward while receiving"; it cannot be accumulated in PrintServer's job buffer before sending
+  // (one A4 color raster is several MB, and the S3 has only 2MB PSRAM, which cannot hold it).
+  // So the IPP side calls UsbPrinter::sendData() directly to forward,
+  // and this class handles **channel mutual exclusion**: while held, new :9100 connections are refused,
+  // and this task's job timing/accounting yields to the IPP job.
   bool beginExternalJob(const char* clientIP);
   void endExternalJob(bool success, size_t bytes);
   bool externalJobActive() const { return _extJobActive; }
@@ -90,7 +90,7 @@ private:
   };
   OpSlot           _testPageOp;
   OpSlot           _resetOp;
-  SemaphoreHandle_t _opLock;   // 保护上面两个 slot 跨任务访问
+  SemaphoreHandle_t _opLock;   // protects the two slots above across tasks
   void _runPendingOps();
 
 private:
@@ -102,38 +102,38 @@ private:
   uint32_t _totalJobs;
   uint32_t _totalBytes;
   uint32_t _failedJobs;
-  uint32_t  _rejectedCount;   // 因为已有作业在跑而被拒绝的连接数（排障用）
-  // 定长而不是 String：见 PrintJob 上方的注释（跨线程读）以及 print_server.cpp 顶部说明
+  uint32_t  _rejectedCount;   // number of connections refused because a job was already running (for troubleshooting)
+  // Fixed-length rather than String: see the comment above PrintJob (cross-thread reads) and the note at the top of print_server.cpp
   char      _lastJob[192];
   unsigned long _lastJobMs;
-  unsigned long _lastActivityMs;  // 最后一次"收到数据 / 成功下发数据"的时间，用于空闲超时判定
-  unsigned long _lastSentMs;      // 最后一次"成功交给打印机"的时间，用于打印通道看门狗
+  unsigned long _lastActivityMs;  // time of the last "data received / data successfully delivered", used for idle timeout checks
+  unsigned long _lastSentMs;      // time of the last "successfully handed to the printer", used for the print channel watchdog
 
   uint8_t* _buffer;
   size_t   _bufferSize;
-  uint8_t* _rxScratch;      // 丢弃用临时缓冲（没有作业时要定期清掉打印机的自由回吐）
+  uint8_t* _rxScratch;      // scratch buffer for discarding (with no job, the printer's free output must be drained periodically)
 
-  // --- 作业收尾状态机（v2.6.1）---
-  // 老代码把"补 FF + 300ms 回读等待"全塞在 task() 的同步路径里：
-  // Epson 补 FF 时打印机走纸会 NAK 数秒，这段时间 :9100 既不 accept 也不读数据，
-  // 表现为"打完一份要等很久才能打下一份"。
-  // 现在收尾拆成 4 个非阻塞阶段，每轮 task() 只推进一小步。
+  // --- Job finish state machine (v2.6.1) ---
+  // Old code stuffed "trailing FF + 300ms read-back wait" into task()'s synchronous path:
+  // while Epson feeds paper for the FF it NAKs for seconds, during which :9100 neither accepts nor reads data,
+  // seen as "after one job, a long wait before the next".
+  // Now finishing is split into 4 non-blocking stages; each task() round advances only a small step.
   enum FinishStage {
-    FIN_IDLE      = 0,   // 没有待收尾的作业
-    FIN_PUMP      = 1,   // 把打印机收尾应答回写给客户端
-    FIN_TAIL      = 2,   // 按机型策略补 FF
-    FIN_SHUT_WR   = 3,   // 主动 shutdown(SHUT_WR) 发 FIN（v2.6.3 核心，见 .cpp）
-    FIN_CLOSE     = 4    // 等 FIN 真正发出去，再 stop() 释放 fd
+    FIN_IDLE      = 0,   // no job waiting to be finished
+    FIN_PUMP      = 1,   // write the printer's finish reply back to the client
+    FIN_TAIL      = 2,   // add FF per model policy
+    FIN_SHUT_WR   = 3,   // actively shutdown(SHUT_WR) to send FIN (core of v2.6.3, see .cpp)
+    FIN_CLOSE     = 4    // wait until FIN is actually sent, then stop() to release the fd
   };
   FinishStage  _finStage = FIN_IDLE;
   unsigned long _finStartMs = 0;
   bool _finNeedFf = false;
-  // 已发出 FIN、fd 等待释放的时刻（0 = 没有待释放的连接）
+  // Time when FIN was sent and the fd is awaiting release (0 = no connection pending release)
   unsigned long _closeSentMs = 0;
-  // IPP 作业占用通道（v2.7.0）：期间 :9100 不接受新连接
+  // IPP job holds the channel (v2.7.0): :9100 accepts no new connections meanwhile
   volatile bool _extJobActive = false;
-  volatile bool _netUpReq = false;        // onNetworkUp() 只置位，打印任务里执行
-  portMUX_TYPE  _chanMux = portMUX_INITIALIZER_UNLOCKED;   // 打印通道占用的原子检查
+  volatile bool _netUpReq = false;        // onNetworkUp() only sets the flag; executed in the print task
+  portMUX_TYPE  _chanMux = portMUX_INITIALIZER_UNLOCKED;   // atomic check of print channel occupancy
   void _doNetworkUp();
 
   JobHistory<HISTORY_LEN> _history;
@@ -141,13 +141,13 @@ private:
   void _recordJob(bool ok, size_t bytes, unsigned long ms);
 
   void _handleClient();
-  // 把打印机回吐的数据搬回 TCP（双向支持）：Windows 轮询状态、PJL 查询、缺纸卡纸告警都走这条路
+  // Pump data returned by the printer back to TCP (bidirectional support): Windows status polling, PJL queries, out-of-paper/jam alerts all use this path
   size_t _pumpBackToClient();
 
-  // --- 作业尾部字节跟踪 ---
-  // 驱动通常自己在作业末尾发 UEL（ESC % -12345X）收尾。这时候固件再补一个裸 FF，
-  // 等于在作业结束之后又开了一页却永远不给数据 —— 打印机就卡在"正在打印中"。
-  // 所以补 FF 之前必须先看驱动自己收尾了没。
+  // --- Job tail byte tracking ---
+  // Drivers usually finish the job themselves by sending UEL (ESC % -12345X) at the end. If the firmware then adds a bare FF,
+  // it effectively opens a new page after the job ended but never supplies data -- the printer gets stuck at "Printing".
+  // So before adding FF we must check whether the driver already finished the job.
   static const size_t JOB_TAIL_KEEP = 24;
   static const size_t JOB_HEAD_KEEP = 24;
   uint8_t      _jobTail[JOB_TAIL_KEEP];
@@ -161,27 +161,27 @@ private:
     _jobTailLen = 0; memset(_jobTail, 0, sizeof(_jobTail));
     _jobHeadLen = 0; memset(_jobHead, 0, sizeof(_jobHead));
   }
-  // 异常终止当前作业：标记失败、复位打印机（清掉半截作业造成的状态机错位）、关闭连接
+  // Abort the current job: mark failed, reset the printer (clearing state-machine misalignment from the partial job), close the connection
   void _abortJob(const String& reason);
-  // 给打印机发 ESC @ 复位，清掉上一个（可能中断的）作业残留状态，避免下次打印错位
+  // Send ESC @ to reset the printer, clearing leftover state of the previous (possibly interrupted) job to avoid misaligned next prints
   void _resetPrinter();
-  // 推进作业收尾状态机（非阻塞，详见 .cpp 中 _runFinish）
+  // Advance the job finish state machine (non-blocking, see _runFinish in .cpp)
   void _startFinish(bool needFf);
   void _runFinish();
-  // 优雅关闭连接（v2.6.3）：先 shutdown(SHUT_WR) 发 FIN，延迟 FIN_RELEASE_MS 再 stop()
+  // Graceful connection close (v2.6.3): first shutdown(SHUT_WR) to send FIN, then stop() after FIN_RELEASE_MS
   void _closeClient();
-  // 到期释放已发 FIN 的 fd；每轮 task() 开头调用
+  // Release fds that have sent FIN when due; called at the start of every task() round
   void _releaseClientIfDue();
-  // 作业正常结束的统一入口：记账 + 决定补不补 FF + 发 FIN 关连接
+  // Unified entry point for normal job completion: accounting + decide whether to add FF + send FIN and close
   void _finishJobSuccess();
 
-  // ⚠️ 必须用这两个，绝不能写 if (_client)（v2.6.3 血泪教训）
-  // WiFiClient 的 operator bool() 返回的是 connected()，而 connected() 在对端
-  // 发来 FIN（TCP 半关闭）之后立刻变 false —— 但此时 socket 还在，而且
-  // **正是我们欠对端一个 FIN**。用 if (_client) 判断会导致：
-  //   · _closeClient() 直接早退，FIN 永远发不出去
-  //   · _client.stop() 从不执行，fd 泄漏、连接挂死
-  //   → 实测固件 0.1 秒就记账「已完成」，客户端 45~90 秒收不到 FIN，队列全堆着。
+  // ⚠️ Must use these two; never write if (_client) (a v2.6.3 lesson learned the hard way)
+  // WiFiClient's operator bool() returns connected(), and connected() becomes false right after the peer
+  // sends FIN (TCP half-close) -- yet the socket still exists, and
+  // **that is exactly when we owe the peer a FIN**. Using if (_client) leads to:
+  //   · _closeClient() returning early, so FIN is never sent
+  //   · _client.stop() never executing, leaking the fd and hanging the connection
+  //   -> observed: firmware accounted "Completed" in 0.1 s, client got no FIN for 45~90 s, queue all piled up.
   int  _clientFd() const { return _client.fd(); }
   bool _clientAlive() const { return _client.fd() >= 0; }
 };

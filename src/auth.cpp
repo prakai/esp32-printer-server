@@ -5,6 +5,8 @@
 #include <esp_random.h>
 #include <mbedtls/sha256.h>
 
+extern volatile bool g_bootShortPress;   // defined in main.cpp
+
 // ---------------------------------------------------------------
 static void toHex(const uint8_t* in, size_t len, String& out) {
   static const char* HX = "0123456789abcdef";
@@ -25,8 +27,8 @@ String Auth::_randomHex(size_t bytes) {
 }
 
 String Auth::_hashPassword(const String& plain) const {
-  // SHA-256(salt + "|" + 明文)。加盐是为了：即使两台设备密码一样，
-  // NVS 里的 hash 也不同，避免"拿别台的 hash 覆盖过来"这种攻击。
+  // SHA-256(salt + "|" + plaintext). Salting ensures that even if two devices share a password,
+  // their NVS hashes differ, preventing attacks like "copy another device's hash over".
   String in = _saltHex;
   in += "|";
   in += plain;
@@ -61,7 +63,7 @@ void Auth::begin() {
 
 void Auth::_loadOrCreate() {
   Preferences p;
-  p.begin(NVS_NAMESPACE, true);   // 只读
+  p.begin(NVS_NAMESPACE, true);   // read-only
   _user       = p.getString(NVS_KEY_ADM_USER, AUTH_DEFAULT_USER);
   _saltHex    = p.getString(NVS_KEY_ADM_SALT, "");
   _hashHex    = p.getString(NVS_KEY_ADM_HASH, "");
@@ -104,7 +106,7 @@ void Auth::_registerFail(String& errOut) {
   if (_failCount >= AUTH_MAX_FAILS) {
     _lockUntilMs = millis() + _lockDurationMs;
     remain = _lockDurationMs;
-    // 锁定时间翻倍，最多到上限
+    // Double the lockout time, up to the cap
     if (_lockDurationMs < AUTH_LOCKOUT_MAX_MS) {
       _lockDurationMs = _lockDurationMs * 2;
       if (_lockDurationMs > AUTH_LOCKOUT_MAX_MS) _lockDurationMs = AUTH_LOCKOUT_MAX_MS;
@@ -128,13 +130,13 @@ String Auth::_issueToken() {
   }
 
   if (slot < 0) {
-    // 槽位满了：淘汰"最久没活动"的那个会话，而不是拒绝登录。
+    // Slots full: evict the session "idle the longest" instead of rejecting the login.
     //
-    // 为什么必须这样：会话只能用"持有令牌"的方式主动登出，没有令牌就腾不出空位。
-    // 一旦累积到上限（多设备登录 / 反复刷新 / 浏览器页面忘关），管理员会
-    // 连正确密码都登不进去，且没有任何自救手段 —— 只能干等会话超时或物理断电。
-    // 对一台要卖给用户放在弱电箱里的设备来说，这是致命的。宁可挤掉别人的会话，
-    // 也不能把主人锁在门外。
+    // Why this is required: sessions can only be logged out actively by "holding the token"; without a token no slot frees up.
+    // Once the cap is reached (multi-device logins / repeated refreshes / forgotten browser tabs), the admin
+    // can't log in even with the correct password and has no way out - only waiting for session timeout or a power cycle.
+    // For a device sold to users and placed in a wiring closet that is fatal. Better to bump someone else's session
+    // than lock the owner out.
     unsigned long now    = millis();
     unsigned long oldest = 0;
     for (int i = 0; i < AUTH_MAX_SESSIONS; i++) {
@@ -204,7 +206,7 @@ bool Auth::login(const String& username, const String& password,
     errOut = "Too many failed attempts, try again in " + String(lockoutRemainingMs() / 1000 + 1) + " s";
     return false;
   }
-  // 锁定期已过：重新给 AUTH_MAX_FAILS 次机会（旧版计数不清零，过期后输错一次就再锁）
+  // Lockout period over: grant AUTH_MAX_FAILS attempts again (old version didn't reset the count, so one wrong try after expiry relocked)
   if (_lockUntilMs != 0) { _lockUntilMs = 0; _failCount = 0; }
   if (username != _user) { _registerFail(errOut); return false; }
 
@@ -214,7 +216,7 @@ bool Auth::login(const String& username, const String& password,
   for (size_t i = 0; i < n; i++) diff |= (unsigned)((uint8_t)h[i] ^ (uint8_t)_hashHex[i]);
   if (diff != 0) { _registerFail(errOut); return false; }
 
-  // 成功：清零失败计数
+  // Success: reset failure count
   _failCount      = 0;
   _lockUntilMs    = 0;
   _lockDurationMs = AUTH_LOCKOUT_BASE_MS;
@@ -251,7 +253,7 @@ bool Auth::changePassword(const String& oldPass, const String& newPass, String& 
   _customPass = true;
   _save();
 
-  // 换密码后踢掉所有会话：万一旧会话已经泄露，改密后立刻失效
+  // Kick all sessions after a password change: if an old session leaked, it becomes invalid immediately
   _dropAllSessions();
   _failCount   = 0;
   _lockUntilMs = 0;
@@ -280,10 +282,10 @@ void Auth::task() {
   }
 
 #if AUTH_FACTORY_RESET_PIN >= 0
-  // 长按 BOOT 键恢复出厂密码 —— 忘密码时唯一的救场手段。
-  // 内部上拉 + 要求"连续按住"，松开立刻清零，悬空引脚的偶发抖动触发不了。
-  // v2.9.7：触发后等松手改成非阻塞（旧版在 loop() 里 delay 最多 30 秒，
-  // 期间 WiFi 管理、网页、OTA 全部停摆）。
+  // Hold the BOOT key to restore the factory password - the only rescue when the password is forgotten.
+  // Internal pull-up + "held continuously" required, released resets to zero, random glitches on a floating pin can't trigger it.
+  // v2.9.7: waiting for release after trigger is now non-blocking (old version delayed up to 30 s in loop(),
+  // stalling WiFi management, web page and OTA).
   static bool waitRelease = false;
   if (digitalRead(AUTH_FACTORY_RESET_PIN) == LOW) {
     if (waitRelease) return;
@@ -298,6 +300,9 @@ void Auth::task() {
       waitRelease = true;
     }
   } else {
+    // Released before the 10 s reset fired -> short press: main loop opens the setup AP
+    if (_holdStartMs && !waitRelease && millis() - _holdStartMs >= BOOT_SHORT_MIN_MS)
+      g_bootShortPress = true;
     _holdStartMs = 0;
     waitRelease = false;
   }

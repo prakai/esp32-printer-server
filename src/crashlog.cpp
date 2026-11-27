@@ -7,16 +7,16 @@ void markStageQ(const char* s, int line) {
   g_crash.stageSeq++;
   g_crash.stageLine = (uint32_t)line;
   g_crash.uptimeAtStage = (uint32_t)(millis() / 1000);
-  // ⚠️ 刻意**不写 stageStr**：stageStr 是"崩溃现场"，只由 markStage()（显式埋点）写。
-  // 热路径改写自己的 hotStage，这样运行期崩溃时 stageStr 不会被立刻冲掉。
+  // ⚠️ Deliberately **does not write stageStr**: stageStr is the "crash scene", written only by markStage() (explicit markers).
+  // The hot path writes its own hotStage, so on a runtime crash stageStr isn't immediately overwritten.
   size_t n = sizeof(g_crash.hotStage) - 1;
   strncpy(g_crash.hotStage, s, n);
   g_crash.hotStage[n] = 0;
 }
 
 void markBootStage(const char* s, int line) {
-  // 只写 bootStage —— 刻意不碰 stageStr/stageLine，
-  // 这样热路径的 markStageQ() 不会把启动阶段的现场冲掉。
+  // Only writes bootStage - deliberately doesn't touch stageStr/stageLine,
+  // so the hot path's markStageQ() won't overwrite the boot-stage scene.
   g_crash.bootStageLine = (uint32_t)line;
   size_t n = sizeof(g_crash.bootStage) - 1;
   strncpy(g_crash.bootStage, s, n);

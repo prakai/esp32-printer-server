@@ -5,11 +5,11 @@
 #include <esp_netif.h>
 
 // ============================================================
-//  IPP / AirPrint 服务端（v2.7.0）
-//  协议：RFC 8010（编码）、RFC 8011（语义）
+//  IPP / AirPrint server (v2.7.0)
+//  Protocol: RFC 8010 (encoding), RFC 8011 (semantics)
 // ============================================================
 
-// --- 操作 ID（RFC 8011）---
+// --- Operation IDs (RFC 8011) ---
 #define IPP_OP_PRINT_JOB                0x0002
 #define IPP_OP_PRINT_URI                0x0003
 #define IPP_OP_VALIDATE_JOB             0x0004
@@ -19,7 +19,7 @@
 #define IPP_OP_GET_JOB_ATTRIBUTES       0x0009
 #define IPP_OP_GET_PRINTER_ATTRIBUTES   0x000B
 
-// --- 状态码 ---
+// --- Status codes ---
 #define IPP_STATUS_OK                   0x0000
 #define IPP_STATUS_OK_IGNORED           0x0001
 #define IPP_STATUS_BAD_REQUEST          0x0400
@@ -28,13 +28,13 @@
 #define IPP_STATUS_OP_NOT_SUPPORTED     0x0501
 #define IPP_STATUS_BUSY                 0x0507
 
-// --- 属性组标签 ---
+// --- Attribute group tags ---
 #define IPP_TAG_OPERATION_ATTRS         0x01
 #define IPP_TAG_JOB_ATTRS               0x02
 #define IPP_TAG_END                     0x03
 #define IPP_TAG_PRINTER_ATTRS           0x04
 
-// --- 值类型（RFC 8010 §3.5.2）---
+// --- Value types (RFC 8010 §3.5.2) ---
 #define IPP_VAL_INT                     0x21
 #define IPP_VAL_BOOLEAN                 0x22
 #define IPP_VAL_ENUM                    0x23
@@ -46,9 +46,9 @@
 #define IPP_VAL_LANG                    0x48
 #define IPP_VAL_MIMETYPE                0x49
 
-// --- 属性名（RFC 8010 §3.1.4：属性名是字符串，不是数字）---
-// v2.9.7：旧版把属性名写成 2 字节"数字名标签"，再在值标签前面多塞了一层——
-// 这不是合法的 IPP 编码，任何客户端（CUPS / iOS / Windows）都解析不了响应。
+// --- Attribute names (RFC 8010 §3.1.4: attribute names are strings, not numbers) ---
+// v2.9.7: the old version wrote attribute names as a 2-byte "numeric name tag", then stuffed an extra layer before the value tag --
+// that is not valid IPP encoding; no client (CUPS / iOS / Windows) could parse the response.
 #define IPP_A_JOB_ID                    "job-id"
 #define IPP_A_JOB_STATE                 "job-state"
 #define IPP_A_JOB_STATE_REASONS         "job-state-reasons"
@@ -81,7 +81,7 @@
 #define IPP_A_SIDES_SUPPORTED           "sides-supported"
 #define IPP_A_JOB_NAME                  "job-name"
 
-// --- 打印机状态（RFC 8011）---
+// --- Printer states (RFC 8011) ---
 #define IPP_PRINTER_IDLE                3
 #define IPP_PRINTER_PROCESSING           4
 #define IPP_PRINTER_STOPPED             5
@@ -89,13 +89,13 @@
 static const uint16_t IPP_PORT = 631;
 
 // ---------------------------------------------------------------
-//  小工具
+//  Small utilities
 // ---------------------------------------------------------------
-// 字节级子串搜索。
-// ⚠️ 不用 Arduino String::indexOf：它对**含 \0 的短标记**（比如 IPP 的
-//    end-of-attributes-tag 单字节 0x03）不可靠 —— 实测始终返回 -1，
-//    表现为"作业数据一个字节都没转发"或"每次只转发 5 字节"
-//    （keep = markLen+4 把 pending 截断到了 5 字节）。
+// Byte-level substring search.
+// ⚠️ Don't use Arduino String::indexOf: it is unreliable for **short markers containing \0** (e.g. IPP's
+//    single-byte end-of-attributes-tag 0x03) -- in testing it always returned -1,
+//    showing up as "not a single byte of job data forwarded" or "only 5 bytes forwarded each time"
+//    (keep = markLen+4 truncated pending to 5 bytes).
 static int findBytes(const String& hay, const char* needle, size_t nlen) {
   if (needle == NULL || nlen == 0) return -1;
   size_t hl = hay.length();
@@ -110,7 +110,7 @@ static int findBytes(const String& hay, const char* needle, size_t nlen) {
   return -1;
 }
 
-// 大小写不敏感地查找子串（Arduino 的 String::toLowerCase() 是原地修改+返回 void）
+// Case-insensitive substring search (Arduino's String::toLowerCase() modifies in place + returns void)
 static int _indexOfCI(const String& hay, const char* needle) {
   int n = strlen(needle);
   int hl = hay.length();
@@ -138,7 +138,7 @@ static void appendU32(String& s, uint32_t v) {
   s += (char)(v & 0xFF);
 }
 
-// RFC 8010 §3.1.4：value-tag(1) name-length(2) name value-length(2) value
+// RFC 8010 §3.1.4: value-tag(1) name-length(2) name value-length(2) value
 static void addAttrRaw(String& s, uint8_t valTag, const char* name, const char* v, uint16_t vl) {
   s += (char)valTag;
   uint16_t nl = name ? (uint16_t)strlen(name) : 0;
@@ -151,7 +151,7 @@ static void addStrAttr(String& s, uint8_t valTag, const char* name, const char* 
   addAttrRaw(s, valTag, name, v, (uint16_t)strlen(v));
 }
 
-// 多值属性的第 2+ 个值：name-length = 0
+// 2nd+ value of a multi-valued attribute: name-length = 0
 static void addExtraValue(String& s, uint8_t valTag, const char* val) {
   addAttrRaw(s, valTag, nullptr, val, (uint16_t)strlen(val));
 }
@@ -175,7 +175,7 @@ static void addKeywordAttr(String& s, const char* name, const char* v) { addStrA
 static void addUriAttr(String& s, const char* name, const char* v)     { addStrAttr(s, IPP_VAL_URI, name, v); }
 static void addMimeAttr(String& s, const char* name, const char* v)    { addStrAttr(s, IPP_VAL_MIMETYPE, name, v); }
 
-// 每个响应都必须以 operation-attributes 组开头，带 charset + natural-language（RFC 8011 §4.1.4）
+// Every response must start with the operation-attributes group, with charset + natural-language (RFC 8011 §4.1.4)
 static void beginResponse(String& s, uint16_t status, uint32_t reqId) {
   s += (char)0x01; s += (char)0x01;   // version 1.1
   appendU16(s, status);
@@ -237,7 +237,7 @@ void IppServer::task() {
   socklen_t plen = sizeof(peer);
   int fd = accept(_listenFd, (struct sockaddr*)&peer, &plen);
   if (fd < 0) return;
-  // IPP 客户端可能连上后长时间不发送（Spooler 会先探测），给一个上限
+  // IPP clients may connect and not send for a long time (the Spooler probes first); set an upper limit
   struct timeval tv = { 10, 0 };
   setsockopt(fd, SOL_SOCKET, SO_RCVTIMEO, &tv, sizeof(tv));
   setsockopt(fd, SOL_SOCKET, SO_SNDTIMEO, &tv, sizeof(tv));
@@ -246,10 +246,10 @@ void IppServer::task() {
 }
 
 // ---------------------------------------------------------------
-//  HTTP 解析：只支持 POST + 我们关心的路径
+//  HTTP parsing: only POST + the paths we care about
 // ---------------------------------------------------------------
 void IppServer::_handleConnection(int fd) {
-  // 读请求头（到 \r\n\r\n 为止）
+  // Read request headers (up to \r\n\r\n)
   String raw;
   uint8_t buf[1024];
   unsigned long start = millis();
@@ -257,27 +257,27 @@ void IppServer::_handleConnection(int fd) {
   while (millis() - start < 10000) {
     int n = recv(fd, buf, sizeof(buf), 0);
     if (n <= 0) break;
-    // 注意：recv 不保证 NUL 终止，必须用 concat(buf, n) 而不是 += (const char*)buf，
-    // 否则会读到 buf 之外的栈内存（越界，且会把垃圾当成 HTTP 头解析）。
+    // Note: recv does not guarantee NUL termination; must use concat(buf, n) instead of += (const char*)buf,
+    // otherwise it reads stack memory beyond buf (out of bounds, and garbage gets parsed as HTTP headers).
     raw.concat(buf, (unsigned int)n);
-    // v2.9.7：indexOf 返回 int；旧版存进 size_t 后 ">= 0" 永远成立，
-    // 第一次 recv 就当成"头读完了"，-1+4=3 当 body 偏移。
+    // v2.9.7: indexOf returns int; the old version stored it in size_t so ">= 0" was always true,
+    // treating the first recv as "headers complete", with -1+4=3 as the body offset.
     int he = raw.indexOf("\r\n\r\n");
     if (he >= 0) { headerEnd = (size_t)he + 4; break; }
-    if (raw.length() > 8192) break;   // 请求头不该这么大
+    if (raw.length() > 8192) break;   // Request headers should not be this large
   }
   if (headerEnd == 0) return;
-  // 只在 HTTP 头里查字段，别扫到 body 里的二进制
+  // Only look up fields in the HTTP headers, don't scan into the binary body
   String hdr = raw.substring(0, headerEnd);
 
-  // 提取方法、路径、Content-Type、Content-Length、multipart 边界
-  // 请求行格式： METHOD SP PATH SP VERSION
+  // Extract method, path, Content-Type, Content-Length, multipart boundary
+  // Request line format: METHOD SP PATH SP VERSION
   //   "GET /ipp/printer HTTP/1.1"
   //        ^0  ^3   ^4         ^16
-  // ⚠️ sp1 是 method **之后**的空格，sp2 是 path **之后**的空格。
-  //    method = [0, sp1)，path = [sp1+1, sp2)。
-  //    （曾经写成 method=substring(sp1+1, sp2) —— 拿到的是路径，
-  //      于是 method 永远不是 GET/POST，客户端一律收到 405。）
+  // ⚠️ sp1 is the space **after** method, sp2 is the space **after** path.
+  //    method = [0, sp1), path = [sp1+1, sp2).
+  //    (It was once written as method=substring(sp1+1, sp2) -- which yields the path,
+  //      so method was never GET/POST and clients always got 405.)
   int sp1 = raw.indexOf(' ');
   int sp2 = raw.indexOf(' ', sp1 + 1);
   if (sp1 < 0 || sp2 < 0) return;
@@ -288,8 +288,8 @@ void IppServer::_handleConnection(int fd) {
 
   String contentType, boundary;
   size_t contentLength = 0;
-  // 注意：Arduino 的 String::toLowerCase() 是**原地修改并返回 void**，
-  // 不能写成 raw.toLowerCase().indexOf(...)。这里用大小写不敏感的手工查找。
+  // Note: Arduino's String::toLowerCase() **modifies in place and returns void**,
+  // so raw.toLowerCase().indexOf(...) can't be written. A case-insensitive manual search is used here.
   int lc = _indexOfCI(hdr, "content-length:");
   if (lc >= 0) {
     int e = hdr.indexOf("\r\n", lc);
@@ -313,10 +313,10 @@ void IppServer::_handleConnection(int fd) {
   Serial.printf("[IPP] %s %s  (len=%u, ct=%s)\n", method.c_str(), path.c_str(),
                 (unsigned)contentLength, contentType.c_str());
 
-  // ⚠️ IPP 规范里 **Get-Printer-Attributes / Get-Jobs / Get-Job-Attributes 用 HTTP GET**
-  //    （无 body），只有 Print-Job / Create-Job / Cancel-Job 用 POST。
-  //    iOS/macOS 的 AirPrint 客户端正是用 GET 拿打印机属性的 —— 只支持 POST 会
-  //    导致手机端根本发现不了打印机。
+  // ⚠️ In the IPP spec **Get-Printer-Attributes / Get-Jobs / Get-Job-Attributes use HTTP GET**
+  //    (no body); only Print-Job / Create-Job / Cancel-Job use POST.
+  //    iOS/macOS AirPrint clients use GET to fetch printer attributes -- supporting only POST would
+  //    mean phones never discover the printer at all.
   if (method == "GET") {
     uint16_t opId2 = 0;
     if (path.startsWith("/ipp/printer"))       opId2 = IPP_OP_GET_PRINTER_ATTRIBUTES;
@@ -353,29 +353,29 @@ void IppServer::_handleConnection(int fd) {
     return;
   }
 
-  // 客户端带 Expect: 100-continue 时必须先回 100，否则它会一直等不发 body
+  // When the client sends Expect: 100-continue we must reply 100 first, otherwise it waits forever without sending the body
   if (_indexOfCI(hdr, "expect: 100-continue") >= 0) {
     const char* cont = "HTTP/1.1 100 Continue\r\n\r\n";
     send(fd, cont, strlen(cont), 0);
   }
-  // 分块传输未实现：老实回 411，客户端会改用 Content-Length 重发，
-  // 而不是把 chunk 长度行当打印数据转给打印机
+  // Chunked transfer not implemented: honestly reply 411; the client will resend with Content-Length,
+  // rather than forwarding chunk-length lines to the printer as print data
   if (_indexOfCI(hdr, "transfer-encoding: chunked") >= 0) {
     const char* resp = "HTTP/1.1 411 Length Required\r\nContent-Length: 0\r\nConnection: close\r\n\r\n";
     send(fd, resp, strlen(resp), 0);
     return;
   }
-  // IPP 头（8 字节）常常和 HTTP 头不在同一个 TCP 段里：读够再解析
+  // The IPP header (8 bytes) is often not in the same TCP segment as the HTTP headers: read enough before parsing
   while (raw.length() < headerEnd + 8 && millis() - start < 10000) {
     int n = recv(fd, buf, sizeof(buf), 0);
     if (n <= 0) break;
     raw.concat(buf, (unsigned int)n);
   }
 
-  // 请求头之后的字节已经在 raw 里（可能包含 IPP 头的开头）
+  // Bytes after the request headers are already in raw (may contain the start of the IPP header)
   String headerBlob = raw.substring(headerEnd);
 
-  // 解析 IPP 请求头
+  // Parse the IPP request header
   uint16_t opId = 0;
   uint32_t reqId = 0;
   if (!_parseIppRequest((const uint8_t*)headerBlob.c_str(),
@@ -436,8 +436,8 @@ void IppServer::_handleConnection(int fd) {
       return;
     }
     default: {
-      // Create-Job/Send-Document 等未实现：回 operation-not-supported，
-      // 客户端会退回到 Print-Job（旧版把 Create-Job 当 Print-Job，会把空 body 当作业）
+      // Create-Job/Send-Document etc. not implemented: reply operation-not-supported,
+      // the client falls back to Print-Job (the old version treated Create-Job as Print-Job, taking the empty body as a job)
       String body;
       beginResponse(body, IPP_STATUS_OP_NOT_SUPPORTED, reqId);
       body += (char)IPP_TAG_END;
@@ -447,18 +447,18 @@ void IppServer::_handleConnection(int fd) {
   }
 }
 
-// 逐个属性走 IPP 请求（RFC 8010 §3.1），返回文件数据起点偏移。
-//   >=0：数据起点（end-of-attributes-tag 之后）
-//   -1 ：属性段还没收全
-//   -2 ：格式错
+// Walk the IPP request attribute by attribute (RFC 8010 §3.1); returns the file data start offset.
+//   >=0: data start (after end-of-attributes-tag)
+//   -1 : attribute section not fully received yet
+//   -2 : malformed
 long IppServer::_findIppDataStart(const uint8_t* p, size_t n) {
   if (n < 8) return -1;
   size_t i = 8;                                  // version(2) op(2) request-id(4)
   while (i < n) {
     uint8_t tag = p[i];
     if (tag == IPP_TAG_END) return (long)(i + 1);
-    if (tag < 0x10) { i++; continue; }           // 分组标签（0x01/0x02/0x04/0x05…）
-    // 属性：value-tag(1) name-len(2) name value-len(2) value
+    if (tag < 0x10) { i++; continue; }           // Group tag (0x01/0x02/0x04/0x05...)
+    // Attribute: value-tag(1) name-len(2) name value-len(2) value
     if (i + 3 > n) return -1;
     size_t nl = ((size_t)p[i + 1] << 8) | p[i + 2];
     size_t j = i + 3 + nl;
@@ -499,29 +499,29 @@ void IppServer::_sendIppResponse(int fd, uint16_t statusCode, uint32_t reqId,
 //  Get-Printer-Attributes
 // ---------------------------------------------------------------
 String IppServer::_buildPrinterAttributes(uint32_t reqId, const String& requested) {
-  (void)requested;   // 总是返回全部（属性很少，客户端会自己挑）
+  (void)requested;   // Always return all (few attributes; the client picks what it needs)
   String body;
   body.reserve(1536);
   beginResponse(body, IPP_STATUS_OK, reqId);
 
   body += (char)IPP_TAG_PRINTER_ATTRS;
-  // v2.9.7：先存成局部变量。旧版 getPrinterUri().c_str() 指向临时 String，
-  // 语句结束即被释放，后面再用就是 use-after-free（编译器 -Wdangling-pointer 报过）。
+  // v2.9.7: store in a local variable first. In the old version getPrinterUri().c_str() pointed into a temporary String,
+  // freed at the end of the statement, so later use was use-after-free (reported by the compiler's -Wdangling-pointer).
   String uri = getPrinterUri();
   addUriAttr(body, IPP_A_PRINTER_URI_SUPPORTED, uri.c_str());
   addKeywordAttr(body, IPP_A_URI_SECURITY_SUPPORTED, "none");
   addKeywordAttr(body, IPP_A_URI_AUTH_SUPPORTED, "none");
-  // 名称
+  // Name
   addNameAttr(body, IPP_A_PRINTER_NAME, "ESP32 PrintServer");
   addTextAttr(body, IPP_A_PRINTER_MAKE_MODEL, "ESP32-S3 USB Print Server");
   addTextAttr(body, IPP_A_PRINTER_INFO, "WiFi print server for USB printers");
-  // 状态
+  // State
   addEnumAttr(body, IPP_A_PRINTER_STATE,
               (_jobActive ? IPP_PRINTER_PROCESSING : IPP_PRINTER_IDLE));
   addKeywordAttr(body, IPP_A_PRINTER_STATE_REASONS, "none");
   addIntAttr(body, IPP_A_PRINTER_UPTIME, (int32_t)(millis() / 1000));
   addBoolAttr(body, IPP_A_PRINTER_ACCEPTING_JOBS, true);
-  // 协议能力
+  // Protocol capabilities
   addKeywordAttr(body, IPP_A_IPP_VERSIONS, "1.1");
   addEnumAttr(body, IPP_A_OPS_SUPPORTED, IPP_OP_PRINT_JOB);
   addEnumExtra(body, IPP_OP_VALIDATE_JOB);
@@ -535,11 +535,11 @@ String IppServer::_buildPrinterAttributes(uint32_t reqId, const String& requeste
   addStrAttr(body, IPP_VAL_LANG, IPP_A_GEN_NATURAL_LANG_SUPP, "en-us");
   addKeywordAttr(body, IPP_A_COMPRESSION_SUPPORTED, "none");
   addKeywordAttr(body, IPP_A_PDL_OVERRIDE, "not-attempted");
-  // 支持的文档格式：ESP32 只做透明转发，格式由打印机决定，
-  // 因此只声明 octet-stream（声明 pdf/urf 会让手机发打印机不认识的数据）
+  // Supported document formats: the ESP32 only forwards transparently, the format is up to the printer,
+  // so only octet-stream is declared (declaring pdf/urf would make phones send data the printer doesn't understand)
   addMimeAttr(body, IPP_A_DOC_FORMAT_DEFAULT, "application/octet-stream");
   addMimeAttr(body, IPP_A_DOC_FORMAT_SUPPORTED, "application/octet-stream");
-  // 颜色 / 介质 / 双面
+  // Color / media / duplex
   addBoolAttr(body, IPP_A_COLOR_SUPPORTED, false);
   addKeywordAttr(body, IPP_A_MEDIA_DEFAULT, "iso_a4_210x297mm");
   addKeywordAttr(body, IPP_A_MEDIA_SUPPORTED, "iso_a4_210x297mm");
@@ -566,7 +566,7 @@ String IppServer::_buildJobAttributes(uint32_t reqId, int32_t jobId) {
 }
 
 // ---------------------------------------------------------------
-//  Print-Job：流式把文件数据转给打印机
+//  Print-Job: stream file data to the printer
 // ---------------------------------------------------------------
 bool IppServer::_handlePrintJob(int fd, uint32_t reqId, const char* contentType,
                                 const char* boundary, size_t contentLength,
@@ -580,7 +580,7 @@ bool IppServer::_handlePrintJob(int fd, uint32_t reqId, const char* contentType,
     return false;
   }
 
-  // 占用打印通道（与 :9100 互斥）
+  // Occupy the print channel (mutually exclusive with :9100)
   if (!_printSvr.beginExternalJob("ipp")) {
     markStage("ipp-nochan", __LINE__);
     String body;
@@ -601,7 +601,7 @@ bool IppServer::_handlePrintJob(int fd, uint32_t reqId, const char* contentType,
   { char d[48]; snprintf(d,sizeof(d),"cl=%u hb=%u",(unsigned)contentLength,(unsigned)headerBlob.length()); markIppDiag(d); }
   int written = _streamJobData(fd, boundary, contentLength, headerBlob);
 
-  // 收尾：告诉打印机作业结束
+  // Finish: tell the printer the job has ended
   markStage("ipp-done", __LINE__);
   _jobState = (written > 0) ? IPP_JOB_COMPLETED : IPP_JOB_ABORTED;
   if (written > 0) _jobsAccepted++; else _jobsFailed++;
@@ -627,7 +627,7 @@ bool IppServer::_handlePrintJob(int fd, uint32_t reqId, const char* contentType,
   return written > 0;
 }
 
-// 往打印机写数据
+// Write data to the printer
 size_t IppServer::_writeToPrinter(const uint8_t* buf, size_t len) {
   if (len == 0) return 0;
   int sent = _printer.sendData(buf, len);
@@ -637,8 +637,8 @@ size_t IppServer::_writeToPrinter(const uint8_t* buf, size_t len) {
     markIppDiag(d);
   }
   if (sent <= 0) {
-    // 诊断：把 sendData 的返回码写进 stage（-1=设备不可用 -2=拿不到锁
-    // -4=USB 传输失败 -5=冷却保护中 0=提交成功但写出 0 字节）
+    // Diagnostics: write sendData's return code into stage (-1=device unavailable -2=could not get lock
+    // -4=USB transfer failed -5=cooldown protection active 0=submitted but 0 bytes written)
     char st[24];
     snprintf(st, sizeof(st), "wr%d", sent);
     markStage(st, __LINE__);
@@ -647,13 +647,13 @@ size_t IppServer::_writeToPrinter(const uint8_t* buf, size_t len) {
   return (size_t)sent;
 }
 
-// 流式读取 body，边收边转发。
-// 两种 body 形态：
-//   A) multipart/related —— 有 boundary，属性是第一段，文件数据在后续段
-//   B) 直接跟在 IPP 属性后面 —— 靠 end-of-attributes-tag 定位
-// 这里都按"跳过属性段、之后全是文件数据"处理：
-//   A 用 boundary 跳过第一段
-//   B 扫描属性段找到 end-of-attributes-tag
+// Stream-read the body, forwarding while receiving.
+// Two body forms:
+//   A) multipart/related -- has a boundary, attributes are the first part, file data in subsequent parts
+//   B) directly following the IPP attributes -- located via end-of-attributes-tag
+// Both are handled as "skip the attribute section, everything after is file data":
+//   A skips the first part using the boundary
+//   B scans the attribute section to find end-of-attributes-tag
 int IppServer::_streamJobData(int fd, const char* boundary, size_t contentLength,
                              const String& headerBlob) {
   markStage("ipp-stream", __LINE__);
@@ -662,34 +662,34 @@ int IppServer::_streamJobData(int fd, const char* boundary, size_t contentLength
 
   const bool multi = (boundary && *boundary);
   const String endMark = multi ? (String("\r\n--") + boundary) : String();
-  // 起点标记：multipart 用第二段的开头；非 multipart 用 IPP 的结束标签。
-  // ⚠️⚠️ IPP 的 end-of-attributes-tag 是**单字节 0x03**（RFC 8010 §3.1），
-  //    不是"整数 0x03 的 4 字节大端编码"（0x03 00 00 00）——
-  //    写成 4 字节就永远匹配不上，表现为"作业数据一个字节都没转发"。
-  // 起点标记（用 char* + 长度，配合字节级 findBytes）：
-  //   multipart  → "\r\n--<boundary>"（第二段的开头）
-  //   非 multipart → 单字节 0x03（IPP 的 end-of-attributes-tag，RFC 8010 §3.1）
-  // ⚠️ 必须用**具名** String 变量持有标记：`(expr).c_str()` 指向临时对象，
-  //    语句结束就析构 → 悬垂指针。
-  // ⚠️ 用显式 uint8_t 数组而不是 String("\x03", 1)：
-  //    Arduino String 的 (const char*, unsigned int) 构造函数配合含 \0 的字面量时
-  //    行为不可靠（实测 indexOf 永远找不到）。直接用字节数组最稳。
+  // Start marker: multipart uses the start of the second part; non-multipart uses IPP's end tag.
+  // ⚠️⚠️ IPP's end-of-attributes-tag is a **single byte 0x03** (RFC 8010 §3.1),
+  //    not "the 4-byte big-endian encoding of integer 0x03" (0x03 00 00 00) --
+  //    written as 4 bytes it never matches, showing up as "not a single byte of job data forwarded".
+  // Start marker (as char* + length, used with the byte-level findBytes):
+  //   multipart  → "\r\n--<boundary>" (start of the second part)
+  //   non-multipart → single byte 0x03 (IPP's end-of-attributes-tag, RFC 8010 §3.1)
+  // ⚠️ The marker must be held in a **named** String variable: `(expr).c_str()` points to a temporary,
+  //    destroyed at the end of the statement → dangling pointer.
+  // ⚠️ Use an explicit uint8_t array rather than String("\x03", 1):
+  //    Arduino String's (const char*, unsigned int) constructor with a literal containing \0
+  //    behaves unreliably (in testing indexOf never finds it). A plain byte array is safest.
   static const uint8_t kEofTag[1] = { 0x03 };
   String markStr = multi ? (String("\r\n--") + boundary) : String();
   const char*  startMark    = multi ? markStr.c_str() : (const char*)kEofTag;
   const size_t startMarkLen = multi ? markStr.length() : 1;
-  // multipart 的宽松版起点标记：部分客户端段之间不严格用 "\r\n--B"，
-  // 直接用 "--B"。找不到严格版时用它兜底。
+  // Lenient multipart start marker: some clients don't strictly use "\r\n--B" between parts,
+  // but just "--B". Used as a fallback when the strict one isn't found.
   const String looseMarkStr = multi ? (String("--") + boundary) : String();
   const char*  looseMark    = multi ? looseMarkStr.c_str() : NULL;
   const size_t looseMarkLen = looseMarkStr.length();
 
-  String pending;              // 跨块扫描用，长度受限
-  bool   inData = false;       // 是否已进入文件数据区
-  bool   skipPartHead = multi; // 数据区开头还要跳过第二段的 MIME 头
-  size_t bodyGot = 0;          // 已从 socket 收到的 body 字节数
+  String pending;              // For cross-chunk scanning, length-limited
+  bool   inData = false;       // Whether we have entered the file data region
+  bool   skipPartHead = multi; // At the start of the data region the second part's MIME headers still need skipping
+  size_t bodyGot = 0;          // Body bytes received from the socket so far
 
-  // 数据区处理：转发给打印机，multipart 时找结束边界。返回 true 表示作业数据已结束。
+  // Data region handling: forward to the printer, look for the closing boundary when multipart. Returns true when job data has ended.
   auto feedData = [&](const uint8_t* p, size_t n) -> bool {
     if (endMark.length()) {
       pending.concat(p, (unsigned int)n);
@@ -701,7 +701,7 @@ int IppServer::_streamJobData(int fd, const char* boundary, size_t contentLength
         pending = "";
         return true;
       }
-      // 没找到完整标记：保留尾巴（标记可能被切断），前面的都转发
+      // Full marker not found: keep the tail (the marker may be split), forward everything before it
       size_t keep = endMark.length() + 4;
       if (pending.length() > keep) {
         size_t send = pending.length() - keep;
@@ -714,16 +714,16 @@ int IppServer::_streamJobData(int fd, const char* boundary, size_t contentLength
     return false;
   };
 
-  // 处理一段数据。返回 true 表示作业数据已结束。
+  // Process one chunk of data. Returns true when job data has ended.
   auto feed = [&](const uint8_t* p, size_t n) -> bool {
     if (inData && skipPartHead) {
-      // multipart 第二段的 MIME 头被切到了下一块：先攒齐再进数据区
-      // （旧版在数据区分支里不检查 skipPartHead，MIME 头会被当打印数据发出去）
+      // The second multipart part's MIME headers were split into the next chunk: accumulate them before entering the data region
+      // (the old version didn't check skipPartHead in the data-region branch, so MIME headers were sent as print data)
       pending.concat(p, (unsigned int)n);
       int he = pending.indexOf("\r\n\r\n");
       if (he < 0) {
         if (pending.length() <= 2048) return false;
-        he = -4;                                   // 异常：放弃跳过，原样转发
+        he = -4;                                   // Abnormal: give up skipping, forward as-is
       }
       String rest = pending.substring((size_t)(he + 4));
       pending = "";
@@ -733,22 +733,22 @@ int IppServer::_streamJobData(int fd, const char* boundary, size_t contentLength
     }
     if (inData) return feedData(p, n);
 
-    // —— 还在找数据区起点 ——
+    // -- Still looking for the data region start --
     pending.concat(p, (unsigned int)n);
     int at;
     size_t markLen;
     if (!multi) {
-      // v2.9.7：按 RFC 8010 逐个属性走到 end-of-attributes-tag。
-      // 旧版"找第一个 0x03 字节"会命中 request-id（如 00 00 00 03）、
-      // 长度字节或属性值里的 0x03，把属性当打印数据发出去或截断作业。
+      // v2.9.7: walk attributes one by one to end-of-attributes-tag per RFC 8010.
+      // The old "find the first 0x03 byte" approach would hit request-id (e.g. 00 00 00 03),
+      // length bytes or 0x03 inside attribute values, sending attributes as print data or truncating the job.
       long e = _findIppDataStart((const uint8_t*)pending.c_str(), pending.length());
-      if (e == -2) {                       // 属性段格式错：兜底按旧逻辑
+      if (e == -2) {                       // Malformed attribute section: fall back to the old logic
         at = findBytes(pending, (const char*)kEofTag, 1);
       } else {
-        at = (e >= 0) ? (int)(e - 1) : -1; // e 是数据起点，tag 在 e-1
+        at = (e >= 0) ? (int)(e - 1) : -1; // e is the data start, the tag is at e-1
       }
       markLen = 1;
-      if (e == -1) return false;   // 属性段没收全：继续攒（不能截断，要从头解析；循环末尾有兜底）
+      if (e == -1) return false;   // Attribute section incomplete: keep accumulating (can't truncate, must parse from the start; fallback at loop end)
     } else {
       at = findBytes(pending, startMark, startMarkLen);
       if (at < 0 && looseMark) at = findBytes(pending, looseMark, looseMarkLen);
@@ -762,7 +762,7 @@ int IppServer::_streamJobData(int fd, const char* boundary, size_t contentLength
     }
     if (at < 0) {
       markStage("ipp-scan", __LINE__);
-      // 保留足够尾巴以防标记被切断（其余丢弃：那是 IPP 属性，不该转给打印机）
+      // Keep enough tail in case the marker is split (discard the rest: those are IPP attributes, not for the printer)
       size_t keep = startMarkLen + 4;
       if (multi && pending.length() > keep + 64) {
         pending = pending.substring(pending.length() - keep);
@@ -772,16 +772,16 @@ int IppServer::_streamJobData(int fd, const char* boundary, size_t contentLength
     pending = pending.substring((size_t)at + markLen);
     inData = true;
     { char d[48]; snprintf(d,sizeof(d),"found@%d",(int)at); markIppDiag(d); }
-    // multipart：跳过第二段的 MIME 头（到 \r\n\r\n 为止）
+    // multipart: skip the second part's MIME headers (up to \r\n\r\n)
     if (skipPartHead) {
       int he = pending.indexOf("\r\n\r\n");
       if (he >= 0) {
         pending = pending.substring((size_t)he + 4);
         skipPartHead = false;
       }
-      // 否则 MIME 头还没收全：下一块由 feed() 顶部的分支接着攒（不截断）
+      // Otherwise MIME headers are not complete yet: the branch at the top of feed() continues accumulating with the next chunk (no truncation)
     }
-    // 已经攒到的数据（若有）立即转发
+    // Forward any data already accumulated immediately
     if (pending.length() && !skipPartHead) {
       { char d[48]; snprintf(d,sizeof(d),"data@%u",(unsigned)pending.length()); markIppDiag(d); }
       total += _writeToPrinter((const uint8_t*)pending.c_str(), pending.length());
@@ -790,18 +790,18 @@ int IppServer::_streamJobData(int fd, const char* boundary, size_t contentLength
     return false;
   };
 
-  // 先处理 headerBlob 里已有的部分
+  // First process what is already in headerBlob
   if (headerBlob.length()) {
     feed((const uint8_t*)headerBlob.c_str(), headerBlob.length());
     bodyGot = headerBlob.length();
   }
 
-  // 持续从 socket 读。
-  // ⚠️ recv 是**阻塞**的（socket 只设了 10 秒 SO_RCVTIMEO）——
-  //    数据收完后如果还在等 recv，客户端会等到超时才拿到 IPP 响应。
-  //    所以必须用 Content-Length 计数，收够就停。
-  // v2.9.7：加总时长 / 空闲上限。旧版每次 recv 等 10 秒、无总上限：
-  // 客户端每 9 秒发 1 字节就能永久占住打印通道（:9100 和 IPP 全被堵死）。
+  // Keep reading from the socket.
+  // ⚠️ recv is **blocking** (the socket only has a 10-second SO_RCVTIMEO) --
+  //    if we still wait on recv after the data is fully received, the client waits until timeout to get the IPP response.
+  //    So Content-Length must be counted, stopping once enough is received.
+  // v2.9.7: add total-duration / idle limits. The old version waited 10 seconds per recv with no total limit:
+  // a client sending 1 byte every 9 seconds could hold the print channel forever (:9100 and IPP both blocked).
   unsigned long t0 = millis(), lastRx = millis();
   for (;;) {
     if (contentLength > 0 && bodyGot >= contentLength) break;
@@ -810,17 +810,17 @@ int IppServer::_streamJobData(int fd, const char* boundary, size_t contentLength
       break;
     }
     int n = recv(fd, buf, sizeof(buf), 0);
-    if (n <= 0) break;                 // 超时 / 出错 / 对端关闭 → 收工
+    if (n <= 0) break;                 // Timeout / error / peer closed → done
     lastRx = millis();
     bodyGot += (size_t)n;
-    if (feed(buf, (size_t)n)) break;    // 遇到结束标记
-    // 非 multipart 时属性段要完整保留才能逐个解析；超过 16KB 一定不正常
+    if (feed(buf, (size_t)n)) break;    // End marker reached
+    // When non-multipart, the attribute section must be kept whole to be parsed one by one; over 16KB is definitely abnormal
     if (!inData && pending.length() > 16384) break;
   }
-  // 兜底：始终没找到数据区起点 → 把手上剩的内容也转发出去。
-  // 宁可多发几个字节让打印机报错，也不能"一个字节都没送到"——
-  // 后者表现为 IPP 客户端收到"作业失败"但完全不知道原因。
-  // 数据区里没等到结束边界（连接提前断）：把留着的尾巴也发出去，别吞掉最后几个字节。
+  // Fallback: data region start never found → forward whatever remains as well.
+  // Better to send a few extra bytes and let the printer error out than to "deliver not a single byte" --
+  // the latter shows up as the IPP client getting "job failed" with no idea why.
+  // Data region never saw the closing boundary (connection dropped early): send the kept tail too, don't swallow the last few bytes.
   if (pending.length() && (!inData || !skipPartHead)) {
     markStage(inData ? "ipp-tail" : "ipp-fallback", __LINE__);
     { char d[48]; snprintf(d,sizeof(d),"fb%u",(unsigned)pending.length()); markIppDiag(d); }

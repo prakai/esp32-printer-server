@@ -13,6 +13,7 @@ struct Features {
   bool ipp     = true;   // IPP server :631
   bool usbip   = true;   // USB/IP server :3240 (no auth! only for Linux CUPS hosts)
   bool history = true;   // job history on the overview page
+  bool led     = true;   // WS2812 status LED
 };
 
 extern Features g_feat;
@@ -26,6 +27,7 @@ inline void featuresLoad() {
   g_feat.ipp     = p.getBool("f_ipp", true);
   g_feat.usbip   = p.getBool("f_usbip", true);
   g_feat.history = p.getBool("f_hist", true);
+  g_feat.led     = p.getBool("f_led", true);
   p.end();
 }
 
@@ -38,14 +40,26 @@ inline void featuresSave(const Features& f) {
   p.putBool("f_ipp", f.ipp);
   p.putBool("f_usbip", f.usbip);
   p.putBool("f_hist", f.history);
+  p.putBool("f_led", f.led);
   p.end();
 }
 
 // Server name lives under the key WiFiManager already reads at boot (NVS_KEY_HOSTNAME).
+// Empty string removes it (back to the SSID-based default).
 inline void serverNameSave(const String& name) {
   Preferences p;
   p.begin(NVS_NAMESPACE, false);
-  p.putString(NVS_KEY_HOSTNAME, name);
+  if (name.length()) p.putString(NVS_KEY_HOSTNAME, name);
+  else p.remove(NVS_KEY_HOSTNAME);
+  p.end();
+}
+
+// Setup-AP password; empty string removes it (back to AP_PASSWORD).
+inline void apPassSave(const String& pass) {
+  Preferences p;
+  p.begin(NVS_NAMESPACE, false);
+  if (pass.length()) p.putString(NVS_KEY_AP_PASS, pass);
+  else p.remove(NVS_KEY_AP_PASS);
   p.end();
 }
 

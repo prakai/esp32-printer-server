@@ -3,6 +3,7 @@
 
 #include <Arduino.h>
 #include <WebServer.h>
+#include <DNSServer.h>
 #include <Update.h>
 #include "auth.h"
 #include "wifi_manager.h"
@@ -20,6 +21,8 @@ public:
 
 private:
   WebServer     _server;
+  DNSServer     _dns;            // captive portal: answers every name with the AP IP while the AP is open
+  bool          _dnsOn = false;
   WiFiManager&  _wifi;
   UsbPrinter&   _printer;
   PrintServer&  _printSvr;
@@ -28,14 +31,15 @@ private:
   bool   _otaRejected;
   String _otaError;
 
-  // --- 鉴权辅助 ---
-  String _reqToken();          // 从 Cookie / Authorization 里取会话令牌
-  bool   _sameOrigin();        // 简易 CSRF 校验
-  bool   _hostOk();            // Host 白名单（防 DNS 重绑定）
-  // allowDefaultPass=true 的接口允许"还没改掉出厂密码"时调用（初次配网必须能连 WiFi）
+  // --- Auth helpers ---
+  String _reqToken();          // Get session token from Cookie / Authorization
+  bool   _sameOrigin();        // Simple CSRF check
+  bool   _hostOk();            // Host whitelist (prevents DNS rebinding)
+  bool   _captiveRedirect();   // AP client asked for a foreign host -> 302 to the AP IP
+  // Endpoints with allowDefaultPass=true may be called "before the factory password is changed" (first-time provisioning must be able to join WiFi)
   bool   _requireAuth(bool allowDefaultPass = false);
 
-  // 路由
+  // Routes
   void _handleRoot();
   void _handleStatus();
   void _handleAuthState();
@@ -49,12 +53,12 @@ private:
   void _handleRestart();
   void _handlePrinterReset();
   void _handleTestPage();
-  void _handleOta();        // 上传结束后回调
-  void _handleOtaUpload();  // 上传过程中流式写 flash
+  void _handleOta();        // Callback after upload finishes
+  void _handleOtaUpload();  // Streams to flash during upload
   void _handleOtaUrl();     // download firmware from an https:// URL
   void _handleSettings();   // server name + feature switches
   bool _wifiWebAllowed();
-  void _handleDebug();      // 读取 RTC 崩溃日志
+  void _handleDebug();      // Read RTC crash log
   void _handleNotFound();
 
   void _sendPage();

@@ -10,38 +10,38 @@
 // --- USB Printer Class ---
 #define USB_CLASS_PRINTER       0x07
 #define USB_SUBCLASS_PRINTER    0x01
-#define USB_PROTOCOL_UNIDIR     0x01  // 单向
-#define USB_PROTOCOL_BIDIR      0x02  // 双向
+#define USB_PROTOCOL_UNIDIR     0x01  // unidirectional
+#define USB_PROTOCOL_BIDIR      0x02  // bidirectional
 #define USB_PROTOCOL_1284       0x03  // IEEE 1284.4
-#define USB_PROTOCOL_IPPUSB     0x04  // IPP over USB（驱动打印/免驱打印的新接口）
+#define USB_PROTOCOL_IPPUSB     0x04  // IPP over USB (new interface for driver/driverless printing)
 
 #define USB_PRINTER_GET_DEVICE_ID   0x00
 #define USB_PRINTER_GET_PORT_STATUS 0x01
 #define USB_PRINTER_SOFT_RESET      0x02
 
-// --- 作业收尾策略 ---
-// 作业发完之后固件要不要再补点东西，取决于打印语言，不能一刀切。
-// 见 printer_db.h 里 Q_TAIL_NONE / Q_TAIL_FF 的说明。
+// --- Job tail strategy ---
+// Whether firmware appends anything after a job depends on the print language; no one-size-fits-all.
+// See Q_TAIL_NONE / Q_TAIL_FF notes in printer_db.h.
 enum PrinterTailPolicy {
-  TAIL_AUTO = 0,  // 看作业末尾字节自动判断（默认，最安全）
-  TAIL_NONE = 1,  // 什么都不补 —— PCLm/PDF、PostScript、PJL 系
-  TAIL_FF   = 2   // 无条件补 FF —— ESC/P、ESC/POS、老式 GDI 裸流
+  TAIL_AUTO = 0,  // auto-detect from the job's trailing bytes (default, safest)
+  TAIL_NONE = 1,  // append nothing -- PCLm/PDF, PostScript, PJL family
+  TAIL_FF   = 2   // always append FF -- ESC/P, ESC/POS, legacy GDI raw streams
 };
 
-// --- IEEE 1284 端口状态位 ---
-#define PS_PAPER_EMPTY  0x20   // 1 = 缺纸
-#define PS_SELECTED     0x10   // 1 = 已选中/在线
-#define PS_NOT_ERROR    0x08   // 1 = 无错误
+// --- IEEE 1284 port status bits ---
+#define PS_PAPER_EMPTY  0x20   // 1 = paper empty
+#define PS_SELECTED     0x10   // 1 = selected/online
+#define PS_NOT_ERROR    0x08   // 1 = no error
 
 enum PrinterState {
   PRINTER_DISCONNECTED = 0,
-  PRINTER_CONNECTED    = 1,   // 已枚举，正在初始化
+  PRINTER_CONNECTED    = 1,   // enumerated, initializing
   PRINTER_READY        = 2,
   PRINTER_BUSY         = 3,
   PRINTER_ERROR        = 4
 };
 
-// USB 链路信息（网页会显示）
+// USB link info (shown on web page)
 struct UsbInfo {
   bool     attached;
   uint8_t  devAddr;
@@ -59,20 +59,20 @@ struct UsbInfo {
   uint8_t  epIn;
   uint16_t epOutMps;
   uint16_t epInMps;
-  uint8_t  ippIfaces; // 该设备上的 IPP-over-USB(7/1/4) 接口数量
-  uint32_t enumCount;   // 累计插拔/重枚举次数
-  int      lastError;   // 最近一次 esp_err
+  uint8_t  ippIfaces; // number of IPP-over-USB (7/1/4) interfaces on this device
+  uint32_t enumCount;   // cumulative plug/re-enumeration count
+  int      lastError;   // most recent esp_err
 };
 
-// IEEE 1284 Device ID 解析结果
+// IEEE 1284 Device ID parse result
 struct PrinterInfo {
-  String deviceId;   // 原始字符串
-  String mfg;        // MFG  制造商
-  String mdl;        // MDL  型号
-  String cmd;        // CMD  支持的页面描述语言
-  String cls;        // CLS  设备类别
-  String des;        // DES  描述
-  String sern;       // SN   序列号
+  String deviceId;   // raw string
+  String mfg;        // MFG  manufacturer
+  String mdl;        // MDL  model
+  String cmd;        // CMD  supported page description languages
+  String cls;        // CLS  device class
+  String des;        // DES  description
+  String sern;       // SN   serial number
 };
 
 class UsbPrinter {
@@ -80,37 +80,37 @@ public:
   UsbPrinter();
 
   bool begin();
-  void task();                                    // 仅在 USB Host 任务中调用
-  // 写数据到 Bulk OUT。timeoutMs 是单块等待上限，默认 USB_XFER_TIMEOUT_MS(30s)，
-  // 给大数据流用；**控制性小写入（ESC @、FF）必须传短值**（见 CTRL_WRITE_TIMEOUT_MS），
-  // 否则打印机已死时这两三个字节也能把 task() 堵住 30 秒 —— 实测这就是
-  // "打印中断后 :9100 既不 accept 也不读数据"的直接原因。
+  void task();                                    // call only from the USB Host task
+  // Write data to Bulk OUT. timeoutMs is the per-chunk wait limit, default USB_XFER_TIMEOUT_MS(30s),
+  // for large data streams; **small control writes (ESC @, FF) must pass a short value** (see CTRL_WRITE_TIMEOUT_MS),
+  // otherwise when the printer is dead even these 2-3 bytes can block task() for 30 s -- tested, this is
+  // the direct cause of "after an interrupted print, :9100 neither accepts nor reads data".
   int  sendData(const uint8_t* data, size_t len,
                 uint32_t timeoutMs = USB_XFER_TIMEOUT_MS);
-  // 从 Bulk IN 端点取回打印机的应答（非阻塞，立刻返回已有字节数；无数据返回 0）
+  // Fetch printer replies from the Bulk IN endpoint (non-blocking, returns available bytes immediately; 0 if no data)
   int  readData(uint8_t* buf, size_t maxLen);
   bool softReset();
 
-  // 故障自愈：打印机被半截作业卡住时会一直 NAK 批量 OUT（以往只能人工断电）。
-  // 这里做三件事：清端点 HALT → EP0 上发打印机类 SOFT_RESET → 下发收尾序列。
-  // 返回 true 表示"值得再试一次写入"；false 表示没救回来（那就真的只能断电）。
-  // 作业收尾策略：结束后到底补不补东西（见 printer_db.h 的 Q_TAIL_* 说明）
+  // Self-recovery: a printer stuck on a half-finished job keeps NAKing bulk OUT (previously only a power cycle helped).
+  // Does three things: clear endpoint HALT -> send printer-class SOFT_RESET on EP0 -> send tail sequence.
+  // Returns true if "worth retrying the write"; false if not recovered (then only a power cycle helps).
+  // Job tail strategy: whether to append anything after the job (see Q_TAIL_* in printer_db.h)
   PrinterTailPolicy tailPolicy() const;
-  // 能不能用固件自带的纯文本测试页（主机型一律 false，见 Q_NO_TEXT_TESTPAGE）
+  // Whether the firmware's built-in plain-text test page can be used (always false for host-based models, see Q_NO_TEXT_TESTPAGE)
   bool textTestPageSupported() const;
 
   bool recover();
   uint32_t getRecoverCount() const { return _recoverCount; }
   uint32_t getRecoverOk()    const { return _recoverOk;    }
 
-  // OTA 写 flash 期间断开打印机（v2.6.6）。
-  // 写 flash 时 flash cache 被禁用，USB 驱动的代码在 flash 上，碰一下就 panic。
-  // 断开设备后 IDF 内部的 usbHostTask 也无事可做，panic 概率大幅下降。
+  // Disconnect the printer while OTA writes flash (v2.6.6).
+  // Flash cache is disabled while writing flash; USB driver code lives in flash, touching it panics.
+  // After disconnecting, IDF's internal usbHostTask has nothing to do, greatly reducing panic odds.
   //
-  // ⚠️ 必须由 USB Host 任务自己去关（requestCloseForOta + 等 otaCloseFinished），
-  //    不能在别的任务里直接调：_closeDevice() 内部会调 usb_host_client_handle_events()，
-  //    和 USB 任务并发调用 usb_host API 会出事；
-  //    反过来先挂起 USB 任务再关也不行 —— 它可能正持有 _usbLock，挂起即死锁。
+  // ⚠️ Must be closed by the USB Host task itself (requestCloseForOta + wait for otaCloseFinished),
+  //    do not call directly from another task: _closeDevice() internally calls usb_host_client_handle_events(),
+  //    calling usb_host API concurrently with the USB task breaks things;
+  //    conversely, suspending the USB task first and then closing also fails -- it may hold _usbLock, suspending deadlocks.
   void requestCloseForOta();
   bool otaCloseFinished() const { return _otaCloseDone; }
 
@@ -120,27 +120,27 @@ public:
   bool hasBulkIn() const { return _epIn != 0; }
   bool isIppDevice() const { return _ippIface; }
   uint32_t getRxBytes() const { return _rxTotal; }
-  // 打印机连续无响应后的冷却保护期：期间转发会立刻失败返回，避免把 loop() 堵死
+  // Cooldown after consecutive printer non-response: forwarding fails immediately during it, to avoid blocking loop()
   bool isStalled() const { return _stallUntilMs != 0 && ((long)(_stallUntilMs - millis())) > 0; }
   String getStallReason() const;
-  // 诊断用：IN 回读通道是不是还开着（部分机型被常驻 IN 请求拖住，需要能看见关没关掉）
+  // Diagnostics: whether the IN readback channel is still open (some models get stuck on a resident IN request; need to see if it closed)
   bool isBidirActive() const { return _inXfer != nullptr && !_inStreamDisabled; }
-  // 回读通道当前是否处于"已暂停、等重试"状态（v2.6.4 起会定时重试，排障用）
+  // Whether readback is currently "paused, awaiting retry" (retried periodically since v2.6.4, for troubleshooting)
   bool isBidirStalled() const { return _inStreamDisabled; }
 
-  // --- 由机型特征库决定的行为开关（未登记的机型回退到 config.h 全局默认）---
-  bool passthrough() const;    // 纯透传模式：一个字节都不许往打印机嘴里塞
-  bool wantsEscReset() const;    // 作业开头要不要发 ESC @
-  bool wantsFormfeed() const;    // 作业结束要不要补 FF
-  bool wantsZlp() const;         // 要不要补零长度包
-  bool ctrlAllowed() const;      // 能不能发控制传输（Device ID / 字符串描述符 / 端口状态）
-  bool bidirAllowed() const;     // 要不要回读 Bulk IN
-  bool failRecoverAllowed() const;  // 打印机拒收时允不允许尝试自愈
+  // --- Behavior switches set by the model quirk DB (unregistered models fall back to config.h global defaults) ---
+  bool passthrough() const;    // pure passthrough mode: not a single byte may be injected into the printer
+  bool wantsEscReset() const;    // send ESC @ at job start?
+  bool wantsFormfeed() const;    // append FF at job end?
+  bool wantsZlp() const;         // append zero-length packet?
+  bool ctrlAllowed() const;      // may control transfers be sent (Device ID / string descriptors / port status)
+  bool bidirAllowed() const;     // read back Bulk IN?
+  bool failRecoverAllowed() const;  // allow self-recovery attempts when the printer refuses data
 
   const UsbInfo&     getUsbInfo() const { return _ui; }
-  const PrinterInfo& getPrinterInfo() const { return _pi; }   // 仅 USB 任务内部使用
-  // v2.9.7：跨任务读取用这个（Web / 打印任务）。_pi 里全是 String，USB 任务重新识别时
-  // 会重新分配，别的任务同时拷贝就是 use-after-free。拿不到锁返回 false，out 不动。
+  const PrinterInfo& getPrinterInfo() const { return _pi; }   // USB task internal use only
+  // v2.9.7: use this for cross-task reads (Web / print task). _pi is all String; when the USB task re-identifies
+  // they are reallocated, so a concurrent copy from another task is use-after-free. Returns false without the lock, out untouched.
   bool getPrinterInfoCopy(PrinterInfo& out, uint32_t waitMs = 200) const {
     if (!_infoLock || xSemaphoreTake(_infoLock, pdMS_TO_TICKS(waitMs)) != pdTRUE) return false;
     out = _pi;
@@ -148,36 +148,36 @@ public:
     return true;
   }
 
-  // --- USB/IP 导出（v2.8.0）---
-  // 转发控制/bulk URB，接管期间停止常驻 IN；尚未完成 Linux/CUPS 端到端验收。
-  // 仅支持当前 claim 的打印接口端点，不是完整的多接口 USB 虚拟化实现。
+  // --- USB/IP export (v2.8.0) ---
+  // Forwards control/bulk URBs, stops resident IN while taken over; Linux/CUPS end-to-end acceptance not yet done.
+  // Only supports endpoints of the currently claimed printer interface; not a full multi-interface USB virtualization.
 
-  // 通用控制传输。data/wLength 按 bmRequestType 的方向解释：
-  //   DIR_IN  → data 是接收缓冲，wLength 是请求的最大长度
-  //   DIR_OUT → data 是要发送的数据，wLength 是长度
-  // 返回实际数据字节数（不含 SETUP）；失败返回负 Linux errno。
+  // Generic control transfer. data/wLength are interpreted by bmRequestType direction:
+  //   DIR_IN  -> data is the receive buffer, wLength is the max requested length
+  //   DIR_OUT -> data is the data to send, wLength is its length
+  // Returns actual data byte count (excluding SETUP); negative Linux errno on failure.
   int controlTransferRaw(uint8_t bmRequestType, uint8_t bRequest,
                          uint16_t wValue, uint16_t wIndex,
                          uint8_t* data, uint16_t wLength,
                          uint32_t timeoutMs = 1000);
 
-  // 按 URB 精确做一次批量传输。ep 是**端点地址**（含方向位）。
-  // isIn=true  → 从打印机读最多 len 字节到 data，返回读到的字节数
-  // isIn=false → 把 data 的 len 字节发给打印机，返回实际写出的字节数
-  // <0 失败。
+  // Perform exactly one bulk transfer per URB. ep is the **endpoint address** (incl. direction bit).
+  // isIn=true  -> read up to len bytes from printer into data, returns bytes read
+  // isIn=false -> send len bytes of data to printer, returns bytes actually written
+  // <0 on failure.
   int bulkTransferRaw(uint8_t ep, uint8_t* data, uint16_t len, bool isIn,
                       uint32_t timeoutMs = USB_XFER_TIMEOUT_MS);
 
-  // USB/IP 模式下停/启常驻 Bulk IN 流（否则会跟 URB 抢端点）。
+  // Stop/start resident Bulk IN stream in USB/IP mode (otherwise it competes with URBs for the endpoint).
   bool setInStreamSuspended(bool on);
 
 
-  // 设备上所有接口的 class/subclass/protocol
-  // （仅 DEVLIST 附带接口数组，IMPORT 不附带）。
+  // class/subclass/protocol of all interfaces on the device
+  // (interface array only in DEVLIST, not in IMPORT).
   int  getIfaceCount() const { return _ifaceCount; }
   bool getIfaceInfo(int idx, uint8_t& cls, uint8_t& sub, uint8_t& proto) const;
 
-  // IEEE 1284 端口状态
+  // IEEE 1284 port status
   uint8_t       getPortStatus() const { return _portStatus; }
   bool          portStatusValid() const { return _portStatusValid; }
   unsigned long portStatusAge() const { return millis() - _lastStatusMs; }
@@ -188,11 +188,11 @@ public:
   String        getStateText() const;
 
   uint32_t getTxErrors() const { return _txErrors; }
-  // v2.9.7：char[] 而不是 String——多个任务（打印/IPP/usbip 写，Web 读）并发，
-  // String 的 realloc 与拷贝交错会 use-after-free；定长缓冲最坏只是读到半截文字。
+  // v2.9.7: char[] instead of String -- multiple tasks (print/IPP/usbip write, Web read) run concurrently,
+  // interleaved String realloc and copy is use-after-free; a fixed buffer at worst reads half-written text.
   String   getLastError() const { char b[sizeof(_lastErrorBuf)]; memcpy(b, (const void*)_lastErrorBuf, sizeof(b)); b[sizeof(b) - 1] = 0; return String(b); }
 
-  // 诊断：EP0 是否挂起、同步 control/bulk 待迟到回调回收数（不含常驻 IN）
+  // Diagnostics: whether EP0 is hung, count of sync control/bulk awaiting late-callback reclaim (excl. resident IN)
   bool     isCtrlHung() const { return _ctrlHung; }
   uint32_t getLeakedXfers() const { return _leakedXfers; }
 
@@ -207,7 +207,7 @@ private:
   unsigned long _lastPollMs;
   uint32_t      _txErrors;
   volatile char _lastErrorBuf[160] = {0};
-  SemaphoreHandle_t _infoLock = nullptr;   // 保护 _pi（跨任务读取）
+  SemaphoreHandle_t _infoLock = nullptr;   // protects _pi (cross-task reads)
   void          _setLastError(const String& s) {
     size_t n = s.length() < sizeof(_lastErrorBuf) - 1 ? s.length() : sizeof(_lastErrorBuf) - 1;
     for (size_t i = 0; i < n; i++) _lastErrorBuf[i] = s[i];
@@ -218,19 +218,19 @@ private:
   usb_device_handle_t      _deviceHandle;
   uint8_t  _epOut, _epIn, _ifaceNum;
   uint16_t _epOutMps, _epInMps;
-  // 设备上所有接口的 class/subclass/protocol（USB/IP DEVLIST 的接口数组）
+  // class/subclass/protocol of all interfaces on the device (USB/IP DEVLIST interface array)
   struct IfaceBrief { uint8_t cls, sub, proto; };
   IfaceBrief _ifaces[256];
   uint8_t   _ifaceCount = 0;
-  // USB/IP 模式下暂停常驻 Bulk IN 流（避免与 URB 抢端点）
+  // pause resident Bulk IN stream in USB/IP mode (avoid competing with URBs for the endpoint)
   bool      _inStreamSuspended = false;
-  // 描述符缓存（v2.9.4）
+  // descriptor cache (v2.9.4)
   uint8_t  _idxMfg, _idxProd, _idxSer;
   String   _strMfg, _strProd, _strSer;
 
-  SemaphoreHandle_t _usbLock;   // 保证 client API 同一时刻只有一个任务在调
+  SemaphoreHandle_t _usbLock;   // ensures only one task calls the client API at a time
 
-  // 每条同步管道独立跟踪；超时后的所有权交给对应迟到回调。
+  // Each sync pipe tracked independently; after timeout ownership passes to the matching late callback.
   usb_transfer_t* _ctrlXfer = nullptr;
   usb_transfer_t* _bulkXfer = nullptr;
   bool _ctrlDone = false, _bulkDone = false;
@@ -239,7 +239,7 @@ private:
   bool _inStopping = false;
   bool _inHalted = false;
   void _resumeInStream();
-  uint8_t _bulkClearEp = 0;  // bulk 超时后待解除 HALT 的端点；不在完成回调里操作端点
+  uint8_t _bulkClearEp = 0;  // endpoint pending HALT clear after bulk timeout; endpoints are not touched in completion callbacks
   bool _clearBulkHalt();
   esp_err_t _submitXfer(usb_transfer_t* t, bool control);
   void _onXferDone(usb_transfer_t* t);
@@ -248,49 +248,49 @@ private:
                              uint16_t wValue, uint16_t wIndex,
                              uint8_t* data, uint16_t wLength, uint32_t timeoutMs);
 
-  // SDK 不支持 timeout_ms；EP0 超时不是取消，必须等真实完成回调。
-  bool     _ctrlHung;         // 有未完成的 EP0 请求时阻止新控制请求
-  uint32_t _leakedXfers;      // 当前交给迟到回调回收的请求数，不是历史泄漏计数
-  bool     _portPollDisabled; // 该机型不支持/不响应端口状态请求，停止轮询
-  unsigned long _lastReidentMs; // 上次尝试重新识别的时间戳（用于控制通道恢复后的重试）
-  bool     _ippIface;         // 当前接管的是 IPP-over-USB 接口
+  // SDK does not support timeout_ms; an EP0 timeout is not a cancel, must wait for the real completion callback.
+  bool     _ctrlHung;         // blocks new control requests while an EP0 request is outstanding
+  uint32_t _leakedXfers;      // number of requests currently handed to late-callback reclaim; not a historical leak count
+  bool     _portPollDisabled; // this model doesn't support/respond to port status requests; stop polling
+  unsigned long _lastReidentMs; // timestamp of last re-identification attempt (for retry after control channel recovers)
+  bool     _ippIface;         // currently claimed interface is IPP-over-USB
 
-  // --- 双向回读（Bulk IN）---
-  // 常驻一条 IN 传输：无数据时设备可能持续 NAK，由硬件轮询；
-  // 完成后回调写入环形缓冲，readData() 再取走。
+  // --- Bidirectional readback (Bulk IN) ---
+  // Keep one resident IN transfer: with no data the device may NAK continuously, polled by hardware;
+  // on completion the callback writes into the ring buffer, readData() then takes it.
   usb_transfer_t* _inXfer;
-  bool            _inBusy;            // 传输是否仍在飞行中
-  bool            _inStreamDisabled;  // IN 端点报错后暂停续传
-  unsigned long   _inRetryAtMs;       // IN 流下次尝试恢复的时间（0 = 不重试）
+  bool            _inBusy;            // whether the transfer is still in flight
+  bool            _inStreamDisabled;  // pause resubmission after an IN endpoint error
+  unsigned long   _inRetryAtMs;       // next time the IN stream tries to resume (0 = no retry)
   uint8_t*        _rxBuf;
-  volatile int    _rxHead;            // 环形缓冲写指针（在 USB task 上下文里被回调写）
-  int             _rxTail;            // 读指针（在 loop task 里被 readData 读）
+  volatile int    _rxHead;            // ring buffer write pointer (written by callback in USB task context)
+  int             _rxTail;            // read pointer (read by readData in loop task)
   uint32_t        _rxTotal;
 
-  uint8_t       _consecTimeouts;   // 连续"传输无回调"次数
-  unsigned long _stallUntilMs;     // 冷却截止时间（非 0 = 处于快速失败保护期）
-  uint8_t       _recoverTrigger;   // 距上次自愈又累计了多少次无回调
-  uint8_t       _recoverInJob;     // 本次作业已经自愈过几次（防止对已死的机器反复空等）
-  uint32_t      _recoverCount;     // 自愈尝试次数
-  uint32_t      _recoverOk;        // 自愈后确实又能写进去的次数
-  // OTA 期间断开设备的请求/完成标志（由 USB 任务自己处理，见 requestCloseForOta）
+  uint8_t       _consecTimeouts;   // consecutive "transfer without callback" count
+  unsigned long _stallUntilMs;     // cooldown deadline (non-zero = in fast-fail protection period)
+  uint8_t       _recoverTrigger;   // no-callback count accumulated since last self-recovery
+  uint8_t       _recoverInJob;     // self-recoveries already done in this job (avoid repeated waits on a dead machine)
+  uint32_t      _recoverCount;     // self-recovery attempt count
+  uint32_t      _recoverOk;        // count of successful writes after self-recovery
+  // request/done flags for disconnecting the device during OTA (handled by the USB task itself, see requestCloseForOta)
   volatile bool _otaClosePending;
   volatile bool _otaCloseDone;
 
-  // 单块批量写入。waitMs 为该块的最长等待；ok 时 sentOut 为实际写入字节数，
-  // stOut 返回 USB 传输状态（用于错误提示）。调用者必须已持有 _usbLock。
+  // Single-chunk bulk write. waitMs is this chunk's max wait; on ok sentOut is bytes actually written,
+  // stOut returns the USB transfer status (for error messages). Caller must already hold _usbLock.
   bool _writeChunk(const uint8_t* data, size_t len, size_t& sentOut,
                    int& stOut, uint32_t waitMs);
-  // 打印机类软复位（走 EP0，不碰批量管道）。调用者必须已持有 _usbLock。
-  // 遵守 Q_NO_CTRL；软件超时后保留请求直到完成，不得强行 free 或绕过挂起守卫。
+  // Printer-class soft reset (via EP0, doesn't touch the bulk pipe). Caller must already hold _usbLock.
+  // Honors Q_NO_CTRL; after a software timeout keep the request until completion; never force free or bypass the hang guard.
   bool _classSoftResetLocked();
-  // 自愈主流程。调用者必须已持有 _usbLock（sendData 在持锁途中调用）。
+  // Self-recovery main flow. Caller must already hold _usbLock (called by sendData while holding the lock).
   bool _recoverLocked();
   void _startInStream();
   void _stopInStream();
   void _onInDone(usb_transfer_t* t);
 
-  // 延后到任务循环里执行的动作（避免事件回调内重入 usb_host_client_handle_events）
+  // Actions deferred to the task loop (avoid re-entering usb_host_client_handle_events from event callbacks)
   uint8_t  _openPendingAddr;
   bool     _openPending;
   bool     _closePending;
@@ -304,15 +304,15 @@ private:
   bool _getDeviceId();
   bool _getPortStatus();
   bool _getStringDesc(uint8_t idx, String& out);
-  // 等待指定 transfer 的回调；未完成时不得读取状态/数据或释放。
+  // Wait for the given transfer's callback; while incomplete do not read status/data or free it.
   bool _awaitXfer(usb_transfer_t* t, uint32_t timeout_ms, bool requireCompleted = true);
   void _releaseXfer(usb_transfer_t* t);
-  // 仅 bulk 可 halt/flush；仍未完成则保留指针，由迟到回调回收。
+  // Only bulk can halt/flush; if still incomplete keep the pointer for late-callback reclaim.
   void _releaseBulkXfer(usb_transfer_t* t);
-  // 仅按现有机型策略发送 ZLP；并非所有 bulk 协议都要求 ZLP。
+  // Send ZLP only per existing model policy; not all bulk protocols require ZLP.
   bool _sendZlp();
   void _parseDeviceId();
-  // 统一解析制造商 / 型号（通用优先级，详见 usb_printer.cpp 顶部注释）
+  // Unified manufacturer / model resolution (generic priority, see comment at top of usb_printer.cpp)
   void _resolveIdentity();
   void _pollStatusIfNeeded();
   void _clearDeviceInfo();

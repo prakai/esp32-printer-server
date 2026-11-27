@@ -2,33 +2,33 @@
 #define AIRPRINT_MDNS_H
 
 // ============================================================
-//  AirPrint / IPP 的 mDNS 广告（v2.7.0）
+//  mDNS advertisement for AirPrint / IPP (v2.7.0)
 //
-//  为什么必须自己写：AirPrint 的免驱发现有两个硬条件，
-//  Arduino 的 MDns 封装**两个都给不了**：
+//  Why we must write it ourselves: driverless AirPrint discovery has two hard requirements,
+//  and Arduino's MDns wrapper **can provide neither**:
 //
-//   1) 服务类型要是 "_ipp._tcp"（IPP）或 "_pdl-datastream._tcp"（旧 AirPrint）
-//   2) **必须额外挂 "_universal" 子类型** —— iOS/macOS 看到 _ipp._tcp 时
-//      会先查有没有 _universal，有才认为是"免驱 AirPrint 打印机"，
-//      没有就退回去只当普通 IPP 打印机（还是要装驱动）。
-//      Arduino 的 addService()/addServiceTxt() 都不支持子类型。
+//   1) The service type must be "_ipp._tcp" (IPP) or "_pdl-datastream._tcp" (legacy AirPrint)
+//   2) **The "_universal" subtype must also be attached** -- iOS/macOS, on seeing _ipp._tcp,
+//      first checks for _universal; only if present is it treated as a "driverless AirPrint printer",
+//      otherwise it falls back to a plain IPP printer (which still needs a driver).
+//      Arduino's addService()/addServiceTxt() support no subtypes.
 //
-//  所以这里直接调 ESP-IDF 原生的 mdns API（mdns_service_subtype_add_for_host）。
+//  So here we call the native ESP-IDF mdns API directly (mdns_service_subtype_add_for_host).
 //
-//  TXT 记录里几个关键字段（AirPrint 客户端会读）：
-//    rp  — resource path，客户端据此拼出 IPP 端点（这里是 /ipp/print）
-//    ty  — 打印机类型（"EPSON-Photo-1390" 之类）
-//    usb-MDL / usb-EF / usb-pdl — 型号与协议描述
-//    pri — 优先级
-//    admin-uri — 管理页地址
+//  Key fields in the TXT record (read by AirPrint clients):
+//    rp  -- resource path; clients build the IPP endpoint from it (here /ipp/print)
+//    ty  -- printer type (e.g. "EPSON-Photo-1390")
+//    usb-MDL / usb-EF / usb-pdl -- model and protocol description
+//    pri -- priority
+//    admin-uri -- admin page address
 // ============================================================
 
 #include <Arduino.h>
 
 class AirPrintMdns {
 public:
-  // 在 MDns.begin() 之后调用。hostName 建议用纯 ASCII（无 .local）
-  // ippPort: IPP 服务端口（631）；printerName: 展示给用户看的名字
+  // Call after MDns.begin(). hostName should be plain ASCII (no .local)
+  // ippPort: IPP service port (631); printerName: name shown to the user
   static bool advertise(const char* hostName, uint16_t ippPort,
                         const char* printerName, const char* model,
                         const char* adminUri, uint16_t adminPort);

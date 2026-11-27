@@ -2,193 +2,201 @@
 #define CONFIG_H
 
 // ============================================================
-//  ESP32-S3 WiFi 打印服务器  v2.9.6（通用版）
+//  ESP32-S3 WiFi print server  v2.9.6 (universal edition)
 //
-//  适用机型：任何暴露「标准 USB 打印机类」接口的打印机
-//            型号由 IEEE 1284 Device ID 自动识别 —— 插上什么就显示什么
-//            实测机型：EPSON Stylus Photo 1390（VID 0x04B8 / PID 0x0007）
-//  原理：ESP32-S3 做 USB Host 接管打印机，
-//        对外提供 Raw Socket(:9100) + mDNS + 网页管理 + OTA
+//  Supported models: any printer exposing a "standard USB Printer Class" interface
+//            Model is auto-detected from the IEEE 1284 Device ID - whatever is plugged in is shown
+//            Tested model: EPSON Stylus Photo 1390 (VID 0x04B8 / PID 0x0007)
+//  Principle: the ESP32-S3 acts as USB Host and takes over the printer,
+//        exposing Raw Socket(:9100) + mDNS + web admin + OTA
 //
-//  支持范围：页面描述语言由电脑端驱动负责，ESP32 只做透明转发，
-//            不需要理解任何页面语言，GDI / 主机型打印机同样可用。
+//  Scope: the page description language is handled by the PC-side driver; the ESP32 only forwards transparently,
+//            it needs to understand no page language, so GDI / host-based printers work too.
 // ============================================================
 
 #define FW_VERSION "2.9.7"
 
-//  兼容性说明（v2.4.0）：
-//   打印数据全程透明转发，固件不理解任何页面描述语言，因此
-//   可透传 PCL / PostScript / ESC-POS / PJL / GDI 数据；具体兼容性需按机型验证。
-//   真正影响某台打印机"能不能用"的是它在 USB 层的脾气差异，
-//   这些差异集中在 printer_db.cpp 的机型特征库里，按 VID:PID 命中。
-//   下面的 JOB_* / ENABLE_* 只是**查不到该机型时的全局默认值**。
+//  Compatibility notes (v2.4.0):
+//   Print data is forwarded transparently end to end; the firmware understands no page description language, so
+//   PCL / PostScript / ESC-POS / PJL / GDI data can pass through; actual compatibility must be verified per model.
+//   What really decides whether a given printer "works" is its quirks at the USB layer;
+//   these quirks are collected in the model quirk database in printer_db.cpp, matched by VID:PID.
+//   The JOB_* / ENABLE_* below are only **global defaults used when the model is not in the database**.
 
-// --- WiFi 兜底配置（一般用网页配网，这里留空即可）---
+// --- WiFi fallback config (normally provisioned via the web page; leave empty here) ---
 #define DEFAULT_WIFI_SSID     ""
 #define DEFAULT_WIFI_PASSWORD ""
 
-// --- 首次配网用的 AP ---
-#define AP_SSID       "PrintServer-Setup"
-#define AP_PASSWORD   "12345678"
+// --- AP used for first-time provisioning ---
+// SSID = AP_SSID_PREFIX + last 3 bytes of the Wi-Fi STA MAC, e.g. "Printer-A1B2C3"
+#define AP_SSID_PREFIX "Printer-"
+#define AP_PASSWORD   "12345678"   // default; changeable on the System page (8-63 chars)
+// When the setup AP opens:
+//   1) no saved Wi-Fi -> at boot, 2) WIFI_AP_AFTER_FAILS failed attempts in a row, 3) short BOOT press
+#define WIFI_AP_AFTER_FAILS       5
+#define WIFI_ATTEMPT_MS           15000   // one connection attempt = begin + this long to succeed
+#define WIFI_MANUAL_AP_MS         600000  // BOOT-opened AP closes after 10 min without connected clients
+#define BOOT_SHORT_MIN_MS         100     // shorter presses are treated as bounce
 
-// --- 打印服务 ---
-// mDNS 对外公布的网络打印机名，可随意改，不影响识别与打印
+// --- Print service ---
+// Network printer name announced via mDNS; change freely, does not affect detection or printing
 #define PRINTER_NAME     "ESP32_PrintServer"
-#define USBIP_PORT              3240        // USB/IP 服务端口（Linux 的 usbip attach 连这个）
-#define RAW_SOCKET_PORT  9100          // JetDirect / AppSocket 端口
+#define USBIP_PORT              3240        // USB/IP service port (Linux usbip attach connects here)
+#define RAW_SOCKET_PORT  9100          // JetDirect / AppSocket port
 #define WEB_SERVER_PORT  80
-#define MDNS_HOSTNAME    "printserver" // 浏览器打开 http://printserver.local
+#define MDNS_HOSTNAME    "printserver" // legacy default only: a saved "printserver" is treated as unset (default = lowercase AP SSID)
 
 // --- USB Host ---
 #define USB_HOST_TASK_PRIORITY    5
 #define USB_HOST_TASK_STACK_SIZE  10240
-#define USB_XFER_CHUNK            8192        // 单次 USB 批量传输最大字节
-#define USB_XFER_TIMEOUT_MS      30000       // 单块批量传输等待上限（打印机忙/走纸时会 NAK，必须留足余量）
-#define PRINT_CHUNK               16384       // 每次从 TCP 取多少字节交给 USB
-#define PRINT_BUFFER_SIZE         (256 * 1024)// PSRAM 缓冲
-#define STATUS_POLL_MS            2000        // IEEE1284 端口状态轮询间隔
+#define USB_XFER_CHUNK            8192        // Max bytes per single USB bulk transfer
+#define USB_XFER_TIMEOUT_MS      30000       // Wait limit per bulk transfer chunk (printer NAKs while busy/feeding paper; leave ample margin)
+#define PRINT_CHUNK               16384       // How many bytes to take from TCP each time and hand to USB
+#define PRINT_BUFFER_SIZE         (256 * 1024)// PSRAM buffer
+#define STATUS_POLL_MS            2000        // IEEE1284 port status polling interval
 
-// --- USB 故障自愈 ---
-// 打印机被半截作业卡住时会一直 NAK 批量 OUT，以往只能人工断电。这里让固件
-// 自己先尝试拉回来：清端点 HALT → EP0 上发打印机类 SOFT_RESET → 下发
-// "UEL + @PJL EOJ + UEL + PCL 复位"收尾序列（详见 usb_printer.cpp 的注释）。
-#define USB_RECOVER_ENABLED       1       // 1 = 启用自动自愈
-// ⚠️ 必须保持 1！sendData() 里某一块写失败后会立刻 break 结束本次作业，
-// 所以"连续 2 次"在同一份作业里永远凑不满 —— 阈值设成 2 的结果是
-// 第一次失败的作业必然被牺牲，要等 Windows 重发下一个作业才自愈。
-#define USB_RECOVER_AFTER         1       // 连续几次"传输无回调"就触发一次自愈
-#define USB_RECOVER_MAX_PER_JOB   2       // 单份作业最多自愈几次（防止对已死的机器反复空等）
-#define USB_RECOVER_MAX_WAIT_MS   1200    // 自愈各步骤的等待上限（要短，别再把任务堵死）
-#define USB_RECOVER_RETRY         1       // 自愈后是否原地重试刚才失败的那块数据
+// --- USB fault self-healing ---
+// A printer stuck on a half-finished job keeps NAKing bulk OUT; previously only a power cycle helped. Here the firmware
+// tries to recover it by itself: clear endpoint HALT -> send printer-class SOFT_RESET on EP0 -> send
+// the "UEL + @PJL EOJ + UEL + PCL reset" closing sequence (see comments in usb_printer.cpp).
+#define USB_RECOVER_ENABLED       1       // 1 = enable automatic self-healing
+// ⚠️ Must stay 1! When a chunk write fails in sendData() it breaks out of the current job immediately,
+// so "2 in a row" can never be reached within the same job - with a threshold of 2,
+// the first failing job is always sacrificed, and recovery waits until Windows resends the next job.
+#define USB_RECOVER_AFTER         1       // Trigger one self-heal after this many consecutive "transfer without callback" events
+#define USB_RECOVER_MAX_PER_JOB   2       // Max self-heals per job (avoid waiting repeatedly on a dead machine)
+#define USB_RECOVER_MAX_WAIT_MS   1200    // Wait limit for each self-heal step (keep it short, don't block the task again)
+#define USB_RECOVER_RETRY         1       // Whether to retry the just-failed chunk in place after self-healing
 
-// 控制性小写入（ESC @ 复位、换页符 FF）的单块等待上限。
-// 这类写入只有 1~2 个字节，打印机若连它都不收，说明已经死了 —— 等 30 秒
-// 毫无意义。v2.6.2 之前它们和业务数据共用 USB_XFER_TIMEOUT_MS(30s)，
-// 于是"打印失败 → _abortJob() → _resetPrinter() 发 ESC @"这一串能把 task()
-// 堵住 30 秒以上，期间 :9100 既不 accept 也不读数据 —— 用户感知就是
-// "打印中断后要等很久才能再打"。
+// Per-chunk wait limit for small control writes (ESC @ reset, form feed FF).
+// Such writes are only 1~2 bytes; if the printer won't even take those, it is dead - waiting 30 s
+// is pointless. Before v2.6.2 they shared USB_XFER_TIMEOUT_MS(30s) with payload data,
+// so the chain "print fails -> _abortJob() -> _resetPrinter() sends ESC @" could block task()
+// for 30+ seconds, during which :9100 neither accepts nor reads data - users perceive it as
+// "after an interrupted print it takes ages before you can print again".
 #define CTRL_WRITE_TIMEOUT_MS     2000
 
-// --- 双向回读（bulk IN → TCP）---
-// 打印机的状态应答（PJL/主机型机型查询、缺纸卡纸告警、墨量）是从 Bulk IN 端点
-// 吐回来的。把它原样回写给 TCP，Windows 端口里就能真正勾上"启用双向支持"，
-// 也能读到真实状态；这也是后续做 IPP-over-USB 透传的前置能力。
-// 风险极低：Bulk 传输只用空闲带宽；打印机不吐数据时这条 transfer 一直 NAK 挂着，
-// 不占 CPU。若某台机 verbose 回读导致异常，可在 printer_db 里给它打 Q_NO_BIDIR。
+// --- Bidirectional readback (bulk IN -> TCP) ---
+// The printer's status replies (PJL/host-based model queries, paper-out/jam alerts, ink levels) come back from the Bulk IN endpoint.
+// Writing them back to TCP as-is lets the Windows port truly enable "bidirectional support"
+// and read the real status; it is also a prerequisite for later IPP-over-USB passthrough.
+// Very low risk: bulk transfers only use idle bandwidth; when the printer sends nothing this transfer just sits NAKed,
+// using no CPU. If a machine misbehaves due to verbose readback, mark it Q_NO_BIDIR in printer_db.
 #define ENABLE_BIDIR_PASSTHROUGH  1
-#define USB_RX_BUFFER_SIZE        (4 * 1024)  // IN 端点回读环形缓冲
-// IN 回读流被 STALL/CRC 打断后，多久重试一次。
-// 必须重试：对 EJL 1284.4 机型（Epson 1390），打印机每收一个包就回一个 ACK，
-// 主机不读 → 打印机 ACK 缓冲塞满 → 直接 NAK 批量 OUT → 作业卡死。
-// 实测 1390 彩色大作业就是这样失败的（回读通道曾被永久禁用）。
+#define USB_RX_BUFFER_SIZE        (4 * 1024)  // IN endpoint readback ring buffer
+// How often to retry after the IN readback stream is interrupted by STALL/CRC.
+// Retrying is mandatory: on EJL 1284.4 models (Epson 1390) the printer returns an ACK for every packet received;
+// host doesn't read -> printer ACK buffer fills up -> it NAKs bulk OUT -> job hangs.
+// Large color jobs on the 1390 failed exactly this way in testing (the readback channel was once permanently disabled).
 #define IN_STREAM_RETRY_MS        3000
 
-// --- 打印机"叫不应"时的快速失败保护 ---
-// 打印机拒收数据（缺粉、卡纸、固件卡死）时，一次批量传输会挂到
-// USB_XFER_TIMEOUT_MS(30s) 才超时，而这段等待会把整个 loop() 堵死：
-// 网页、API、OTA 全部无响应。Windows 后台又会不停重试失败的作业，
-// 于是板子被永久锁死 —— 这正是"客户一出问题就打不开管理页"的场景。
-// 连续超时达到上限后，进入冷却：期间新作业立刻失败返回，不傻等，
-// 让网页和 API 保持可用；冷却结束自动恢复尝试。
-#define USB_STALL_MAX_TIMEOUTS    3       // 连续几次传输无回调就判定打印机失联
-#define USB_STALL_COOLDOWN_MS     15000   // 冷却时长（毫秒）
+// --- Fast-fail protection when the printer "doesn't answer" ---
+// When the printer refuses data (out of toner, paper jam, firmware hang), a single bulk transfer hangs until
+// USB_XFER_TIMEOUT_MS(30s) times out, and that wait blocks the whole loop():
+// web page, API and OTA all stop responding. The Windows spooler keeps retrying the failed job,
+// so the board gets locked up permanently - exactly the "customer has a problem and can't open the admin page" scenario.
+// After reaching the consecutive-timeout limit, enter a cooldown: new jobs fail immediately instead of waiting,
+// keeping the web page and API usable; attempts resume automatically when the cooldown ends.
+#define USB_STALL_MAX_TIMEOUTS    3       // Consecutive transfers without callback before the printer is deemed lost
+#define USB_STALL_COOLDOWN_MS     15000   // Cooldown duration (ms)
 
-// 每个新打印作业开始前，先给打印机发 ESC @ 复位，清掉上一个（可能中断的）
-// 作业残留的状态机，避免半截光栅数据污染下一次打印导致错位。
-// 注意：对 HP 这类走 @PJL 流的打印机，作业开头硬塞 ESC @ 会打乱 PJL 解析，
-// 导致 HP 收下数据却卡在“正在打印文档”不出纸。HP 用户请置 0。
-// 这**只是查不到该机型时的全局默认值**；printer_db.cpp 里登记过的机型
-// 以库中的 Q_WANT_ESC_RESET / Q_NO_ESC_RESET 为准（HP 已在库中置禁止）。
+// Before each new print job, send ESC @ to reset the printer, clearing the state machine left over from the previous
+// (possibly interrupted) job, so half-sent raster data doesn't corrupt the next print and cause misalignment.
+// Note: for printers like HP that use a @PJL stream, forcing ESC @ at the job start breaks PJL parsing,
+// so the HP accepts the data but gets stuck at "Printing document" without feeding paper. HP users set 0.
+// This is **only the global default when the model is not in the database**; for models registered in printer_db.cpp
+// the database's Q_WANT_ESC_RESET / Q_NO_ESC_RESET takes precedence (HP is already set to disabled there).
 #define JOB_RESET_ON_CONNECT      0
-// 每个作业成功转发完、关闭连接前，补发一个换页符(FF=0x0C)。
+// After each job is forwarded successfully, send an extra form feed (FF=0x0C) before closing the connection.
 //
-// ⚠️ v2.6.5 起**默认关闭**（0 = 不补）。
-//   理由：市面上的老牌打印服务器（D-Link 友讯 DPR-2000 等）之所以能"通用支持
-//   所有打印机"，靠的就是**一个字节都不加**。我们过去默认补 FF，理由是
-//   "多数打印机补一个 FF 至多空走一张纸，无害"—— 但对 Epson 1390 这类
-//   自带完整收尾协议（JE BC=1 00 + ESC 00 00 00）的机型，插在驱动收尾之后
-//   的裸 FF 恰恰就是"作业结束后又开一页"，用户实测表现为
-//   **彩色相片直接出白纸**。
-//   驱动发来的数据自带收尾标记（%%EOF / UEL / @PJL EOJ / JE BC=1 00 / ESC 00 00 00），
-//   固件擅自补一个只会坏事的概率远大于"救回来"的概率。
-//   确实需要补 FF 的机型，在 printer_db.cpp 里显式登记 Q_WANT_FORMFEED 或 Q_TAIL_FF。
+// ⚠️ Since v2.6.5 **off by default** (0 = don't append).
+//   Reason: classic print servers on the market (D-Link DPR-2000 etc.) manage to "universally support
+//   all printers" precisely by **not adding a single byte**. We used to append FF by default, reasoning
+//   "for most printers an extra FF at worst feeds one blank sheet, harmless" - but for models like the Epson 1390
+//   that have their own complete closing protocol (JE BC=1 00 + ESC 00 00 00), a bare FF inserted after the driver's
+//   closing sequence is exactly "start a new page after the job ended"; users observed this as
+//   **color photos coming out as blank paper**.
+//   Data from the driver carries its own end markers (%%EOF / UEL / @PJL EOJ / JE BC=1 00 / ESC 00 00 00);
+//   the firmware appending one on its own is far more likely to break things than to "rescue" them.
+//   Models that really need an FF should be registered explicitly in printer_db.cpp with Q_WANT_FORMFEED or Q_TAIL_FF.
 #define JOB_APPEND_FORMFEED       0
 
-// --- 作业超时保护（修复"打印失灵、必须重启"）---
-// 只要有一个连上来却既不发数据也不断开的连接（Windows 端口的双向探测、
-// 被取消的打印作业留下的半开连接等），_currentJob 就会永远 active，
-// 之后所有打印都被"打印机忙"拒绝，且不会自行恢复 —— 只能重启板子。
-// 下面两个超时让固件自愈，无需重启。
-#define JOB_NODATA_TIMEOUT_MS     15000   // 连上后一直没收到任何数据 → 判定空连接，快速断开
-// RAW 9100 没有作业长度字段。Windows 发送完数据后会等服务端关闭，而旧固件又等 Windows
-// 先关闭，双方互等到约 60 秒，队列一直显示“正在打印”。已有数据全部下发后，TCP 连续静默
-// 1.5 秒即可认定本作业发送完毕，由服务端主动关闭连接。
+// --- Job timeout protection (fixes "printing breaks, must reboot") ---
+// Any connection that connects but neither sends data nor disconnects (Windows port bidirectional probing,
+// half-open connections left by cancelled print jobs, etc.) keeps _currentJob active forever,
+// after which all prints are rejected as "printer busy" with no self-recovery - only a board reboot helps.
+// The two timeouts below let the firmware self-heal without rebooting.
+#define JOB_NODATA_TIMEOUT_MS     15000   // No data received at all since connecting -> treat as empty connection, disconnect quickly
+// RAW 9100 has no job length field. After sending the data Windows waits for the server to close, while old firmware waited
+// for Windows to close first; both waited ~60 s and the queue kept showing "Printing". Once all received data has been sent,
+// 1.5 s of continuous TCP silence means the job is fully sent, and the server closes the connection itself.
 #define JOB_DATA_IDLE_END_MS       1500
-// 发出 FIN 之后，等多久才 stop() 真正释放 fd。
-// 必须给 lwIP 留出把 FIN 放进发送队列并刷出去的时间 —— 紧跟着 stop() 会让
-// lwIP 在"还有未发送数据"的情况下直接 abort（发 RST 而不是 FIN），
-// 客户端就读不到作业结束的信号了（v2.6.3 实测：200ms 足够，别设 0）。
+// After sending FIN, how long to wait before stop() actually releases the fd.
+// lwIP must be given time to queue the FIN and flush it out - calling stop() right away makes
+// lwIP abort directly while "unsent data remains" (sending RST instead of FIN),
+// and the client never sees the end-of-job signal (v2.6.3 tested: 200ms is enough, don't set 0).
 #define FIN_RELEASE_MS             200
-#define JOB_IDLE_TIMEOUT_MS       60000   // 真正异常连接的最终兜底
-#define JOB_TX_STALL_MS           120000  // 作业期内这么久没成功下发过任何字节 → 打印机失联，放弃本作业。
-                                          // 作用：打印机 NAK 时我们把 job.abort 了，客户端（Windows 后台）
-                                          // 会不停重试，每次重试都占着唯一的连接槽若干秒；有这道闸才能保证
-                                          // 通道总能被释放给后来者，不会出现"某台电脑把打印服务器占死"。
-#define JOB_MAX_DURATION_MS       600000  // 单个作业最长占用通道的时间（10 分钟）。
-                                          // 正常打印无论如何都远小于此；超时的只可能是异常客户端，必须回收。
-                                          // 必须大于 USB_XFER_TIMEOUT_MS(30000)：
-                                          // 打印机忙时一次批量传输可能阻塞近 30s，
-                                          // 超时设太小会把正常打印误判为空闲而掐掉。
-// IEEE1284 端口状态查询（class request）纯属可选信息，raw 打印完全不需要。
-// 不少 GDI / 主机型打印机（如 Epson 1390）对它长时间 NAK，而本 IDF 版本
-// usb_transfer_t::timeout_ms 无效、EP0 又无取消接口，会留下永久悬挂的传输。故默认关闭，需要时再置 1。
+#define JOB_IDLE_TIMEOUT_MS       60000   // Final fallback for truly abnormal connections
+#define JOB_TX_STALL_MS           120000  // No byte successfully sent during the job for this long -> printer lost, abandon this job.
+                                          // Purpose: when the printer NAKs we abort the job, and the client (Windows spooler)
+                                          // keeps retrying, each retry holding the only connection slot for several seconds; this gate guarantees
+                                          // the channel is always released to later clients, so no "one PC hogs the print server to death".
+#define JOB_MAX_DURATION_MS       600000  // Max time a single job may occupy the channel (10 minutes).
+                                          // Normal printing is always far below this; anything exceeding it must be an abnormal client and must be reclaimed.
+                                          // Must be greater than USB_XFER_TIMEOUT_MS(30000):
+                                          // when the printer is busy one bulk transfer may block for nearly 30s,
+                                          // a timeout set too small would misjudge normal printing as idle and cut it off.
+// IEEE1284 port status query (class request) is purely optional info; raw printing doesn't need it at all.
+// Many GDI / host-based printers (e.g. Epson 1390) NAK it for a long time, and in this IDF version
+// usb_transfer_t::timeout_ms has no effect and EP0 has no cancel API, leaving a permanently hanging transfer. So off by default; set 1 if needed.
 #define ENABLE_PORT_STATUS_POLL   0
 
-// --- 测试页 ---
-// ESC/P 系列（爱普生、多数针式机）填 1：测试页前会先发 ESC @ 复位打印机
-// PCL / PostScript / 热敏票据机请改成 0，否则可能打出乱码
-// HP 用户置 0（避免测试页开头也带 ESC @）
+// --- Test page ---
+// ESC/P family (Epson, most dot-matrix) set 1: sends ESC @ to reset the printer before the test page
+// PCL / PostScript / thermal receipt printers change to 0, otherwise garbage may print
+// HP users set 0 (avoid ESC @ at the start of the test page too)
 #define TESTPAGE_PREPEND_ESC_RESET   0
 
-// --- 状态 LED（没有外接 LED 也不影响功能）---
-#define LED_PIN          2
-#define LED_WIFI_OK      1
-#define LED_PRINTING     2
-#define LED_ERROR        3
+// --- Status LED: on-board WS2812 (DevKitC-1 v1.0 / N16R8 clones: GPIO48; DevKitC-1 v1.1: GPIO38) ---
+#define LED_PIN          48
+#define LED_BRIGHTNESS   20      // 0-255 per channel at full colour
+
+// --- Serial log ---
+#define HB_INTERVAL_MS   60000   // [HB] status line interval; 0 = off
 
 // --- OTA ---
 #define OTA_HOSTNAME  "printserver"
-#define OTA_PASSWORD  ""     // 留空=不设密码；设了以后 Arduino IDE 与网页 OTA 都要输入
+#define OTA_PASSWORD  ""     // Empty = no password; once set, both Arduino IDE and web OTA require it
 #define OTA_PORT      3232
 
-// --- 看门狗 ---
+// --- Watchdog ---
 #define WDT_TIMEOUT_SEC   60
 
 // ============================================================
-//  Web 管理后台鉴权（v2.5.0）
-//  之前的版本任何人打开管理页都能改 WiFi、刷固件、重启设备 —— 放到客户
-//  环境里就是"谁都能改"。现在所有写操作都要登录。
-//  密码用 SHA-256(salt + 密码) 存 NVS，不存明文；salt 随机生成。
+//  Web admin authentication (v2.5.0)
+//  In earlier versions anyone opening the admin page could change WiFi, flash firmware, reboot the device - deployed at a customer
+//  site that means "anyone can change it". Now all write operations require login.
+//  Password stored in NVS as SHA-256(salt + password), never plaintext; salt is randomly generated.
 // ============================================================
 #define AUTH_ENABLED             1
 #define AUTH_DEFAULT_USER        "admin"
-#define AUTH_DEFAULT_PASS        "admin"   // 出厂默认，登录后强制要求修改
+#define AUTH_DEFAULT_PASS        "admin"   // Factory default; change is forced after login
 #define AUTH_PASS_MIN_LEN        4
 #define AUTH_PASS_MAX_LEN        32
-#define AUTH_TOKEN_BYTES         16        // 会话令牌长度 -> 32 个 hex 字符
-#define AUTH_SESSION_TIMEOUT_MS  (2 * 3600 * 1000UL)  // 多久无操作算过期
-#define AUTH_MAX_SESSIONS        6         // 最多几个并发会话（网页/手机同时开也够）
-#define AUTH_MAX_FAILS           5         // 连续错几次开始锁定
-#define AUTH_LOCKOUT_BASE_MS     30000     // 首次锁定 30 秒
-#define AUTH_LOCKOUT_MAX_MS      (30 * 60 * 1000UL)   // 锁定时长上限 30 分钟
+#define AUTH_TOKEN_BYTES         16        // Session token length -> 32 hex chars
+#define AUTH_SESSION_TIMEOUT_MS  (2 * 3600 * 1000UL)  // Inactivity time before expiry
+#define AUTH_MAX_SESSIONS        6         // Max concurrent sessions (enough for web/phone open at once)
+#define AUTH_MAX_FAILS           5         // Consecutive failures before lockout starts
+#define AUTH_LOCKOUT_BASE_MS     30000     // First lockout 30 seconds
+#define AUTH_LOCKOUT_MAX_MS      (30 * 60 * 1000UL)   // Lockout duration cap 30 minutes
 #define AUTH_SESSION_COOKIE      "PSID"
 
-// 忘记密码的救场手段：长按 BOOT 键（GPIO0）10 秒清空管理员密码。
-// 必须连续按住，悬空引脚的偶发抖动触发不了。没有实体按键的板子请置 -1 关闭。
+// Forgot-password rescue: hold the BOOT key (GPIO0) for 10 seconds to clear the admin password.
+// Must be held continuously; random glitches on a floating pin can't trigger it. Boards without a physical button set -1 to disable.
 #define AUTH_FACTORY_RESET_PIN   0
 #define AUTH_FACTORY_HOLD_MS     10000
 
-// --- NVS 键名 ---
+// --- NVS key names ---
 #define NVS_NAMESPACE     "printsvr"
 #define NVS_KEY_SSID      "wifi_ssid"
 #define NVS_KEY_PASS      "wifi_pass"
@@ -196,54 +204,55 @@
 #define NVS_KEY_ADM_USER  "adm_user"
 #define NVS_KEY_ADM_SALT  "adm_salt"
 #define NVS_KEY_ADM_HASH  "adm_hash"
-#define NVS_KEY_ADM_SET   "adm_set"   // 1 = 用户已改过密码（不再是出厂默认）
+#define NVS_KEY_AP_PASS   "ap_pass"
+#define NVS_KEY_ADM_SET   "adm_set"   // 1 = user has changed the password (no longer factory default)
 
 // ============================================================
-//  v2.5.0：稳定性改造
+//  v2.5.0: stability rework
 // ============================================================
 
-// --- 打印任务独立成 FreeRTOS 任务 ---
-// 以前 PrintServer::task() 直接跑在 loop() 里。打印机拒收数据时一次 USB 批量
-// 传输会阻塞 30 秒，这段时间 loop() 完全停摆 —— 网页打不开、API 无响应、
-// OTA 推不进去，而 Windows 打印后台还在不停重试，板子等于被永久锁死。
-// 现在打印服务跑在独立任务/独立核心上，就算卡住也不影响管理界面。
-#define PRINT_TASK_CORE         0      // 与 loop()（跑在 core1）分开，真正并行
+// --- Print service as a standalone FreeRTOS task ---
+// Previously PrintServer::task() ran directly in loop(). When the printer refuses data, one USB bulk
+// transfer blocks for 30 seconds, and loop() stalls completely - web page won't open, API unresponsive,
+// OTA can't be pushed, while the Windows spooler keeps retrying; the board is effectively locked up forever.
+// Now the print service runs in its own task/core, so even if it hangs the admin UI is unaffected.
+#define PRINT_TASK_CORE         0      // Separate from loop() (runs on core1), truly parallel
 #define PRINT_TASK_PRIORITY     2
 #define PRINT_TASK_STACK_SIZE   8192
 #define PRINT_TASK_DELAY_MS     1
 
-// --- WiFi 抗抖动（"网络抖动"专门处理）---
-// 1) 关掉 modem sleep：这是打印服务器场景最重要的一条。
-//    默认节能模式会让 WiFi 周期睡几十毫秒，TCP 延迟抖动可达数百毫秒，
-//    打印作业出现明显卡顿、偶发断流，Windows 端表现为"打印到一半失败"。
+// --- WiFi anti-jitter (dedicated handling of "network jitter") ---
+// 1) Disable modem sleep: the single most important item for a print server.
+//    The default power-save mode makes WiFi sleep periodically for tens of ms; TCP latency jitter can reach hundreds of ms,
+//    print jobs stutter visibly and drop occasionally; on Windows it shows as "print fails halfway".
 #define WIFI_DISABLE_SLEEP        1
-// 2) 三级重连：先 reconnect()；连续失败后整链路重新关联；长时间离线再重启 WiFi 驱动。
-#define WIFI_RETRY_MIN_MS         5000    // 首次重连间隔
-#define WIFI_RETRY_MAX_MS         60000   // 退避上限
-#define WIFI_REASSOC_AFTER        3       // 连续失败几次后改走完整重新关联
-#define WIFI_DRIVER_RESET_AFTER   8       // 再失败几次就 WiFi.mode 级复位
-// 3) 长时间连不上 → 自动开后备 AP，避免设备彻底失联（这是"忘了路由器密码
-//    / 路由器换了 SSID / 设备挪远了"时唯一的救场手段）。
-#define WIFI_FALLBACK_AP_MS       180000  // 离线多久后开后备 AP
-// 配网 AP 下：已有保存的 WiFi 时，每隔这么久后台试连一次（无手机连着热点时才试），
-// 解决"停电后路由器比板子起得慢 → 板子永远卡在配网 AP"。
+// 2) Three-level reconnect: first reconnect(); after repeated failures full re-association; long offline restarts the WiFi driver.
+#define WIFI_RETRY_MIN_MS         5000    // First reconnect interval
+#define WIFI_RETRY_MAX_MS         60000   // Backoff cap
+#define WIFI_REASSOC_AFTER        3       // After this many consecutive failures switch to full re-association
+#define WIFI_DRIVER_RESET_AFTER   8       // After this many more failures do a WiFi.mode-level reset
+// 3) Long time unable to connect -> auto-start fallback AP so the device never goes fully dark (the only rescue when
+//    "forgot the router password / router SSID changed / device moved too far").
+
+// In provisioning AP mode: if a WiFi is saved, try connecting in the background this often (only when no phone is on the hotspot),
+// fixing "after a power outage the router boots slower than the board -> board stuck in provisioning AP forever".
 #define WIFI_AP_SETUP_RETRY_MS    60000
-// 网页配网：单次连接最长等待
+// Web provisioning: max wait for a single connection attempt
 #define WIFI_CONNECT_TIMEOUT_MS   20000
-// 连上新 WiFi 后热点再保留多久才关（让手机能看到结果 / 新 IP）
+// How long to keep the hotspot after joining the new WiFi (so the phone can see the result / new IP)
 #define WIFI_AP_LINGER_MS         120000
-// 开着热点时扫描的每信道驻留（ms）。越短热点断得越少；默认 300ms×13 信道≈4s 会把手机踢掉
+// Per-channel dwell (ms) when scanning with the hotspot on. Shorter = fewer hotspot drops; default 300ms x 13 channels ~ 4s kicks the phone off
 #define WIFI_SCAN_DWELL_AP_MS     120
 #define WIFI_SCAN_DWELL_STA_MS    300
-// 4) 链路质量采样
+// 4) Link quality sampling
 #define WIFI_RSSI_SAMPLE_MS       2000
-#define WIFI_RSSI_HISTORY         30      // 保留多少个采样点（约 1 分钟）
+#define WIFI_RSSI_HISTORY         30      // How many samples to keep (about 1 minute)
 
-// --- 内存自愈 ---
-// 长时间运行的内存碎片化会让偶发的分配失败变成永久故障。
-// 堆长时间低于阈值且当前没有作业在跑时，自动重启（比重置丝杆/打印机成本低得多）。
+// --- Memory self-healing ---
+// Long-running heap fragmentation turns occasional allocation failures into permanent faults.
+// If the heap stays below the threshold for long and no job is running, auto-reboot (far cheaper than resetting the printer).
 #define HEAP_GUARD_ENABLE         1
-#define HEAP_GUARD_MIN_KB         24      // 低于此值开始计时
-#define HEAP_GUARD_HOLD_MS        30000   // 持续这么久才真的重启
+#define HEAP_GUARD_MIN_KB         24      // Start timing below this value
+#define HEAP_GUARD_HOLD_MS        30000   // Only actually reboot after it persists this long
 
 #endif // CONFIG_H

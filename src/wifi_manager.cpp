@@ -1,5 +1,6 @@
 #include "wifi_manager.h"
 #include <esp_wifi.h>
+#include <esp_mac.h>
 
 WiFiManager::WiFiManager()
   : _mode(WSTATE_NONE),
@@ -14,40 +15,71 @@ WiFiManager::WiFiManager()
   memset(_rssiHist, 0, sizeof(_rssiHist));
 }
 
-// 关掉 WiFi modem sleep —— 这是打印服务器场景里最容易被忽略的一条。
-// 默认的节能模式会让 WiFi 周期性休眠几十毫秒，TCP 延迟抖动可达数百毫秒，
-// 打印作业出现明显卡顿、偶发断流，Windows 端表现为"打印到一半失败"。
+// Disable WiFi modem sleep - the most easily overlooked item for a print server.
+// The default power-save mode makes WiFi sleep periodically for tens of ms; TCP latency jitter can reach hundreds of ms,
+// print jobs stutter visibly and drop occasionally; on Windows it shows as "print fails halfway".
 void WiFiManager::_applyStationTuning() {
 #if WIFI_DISABLE_SLEEP
   WiFi.setSleep(false);
 #endif
-  // 自动重连关掉改由 task() 统一管：我们要自己的退避节奏和升级策略，
-  // 让 IDF 自己反复重试反而会在弱信号环境下把节奏打乱。
+  // Auto-reconnect is disabled and handled centrally by task(): we want our own backoff cadence and escalation strategy;
+  // letting IDF retry on its own would disrupt that cadence in weak-signal environments.
   WiFi.setAutoReconnect(false);
 }
 
 void WiFiManager::begin() {
-  _hostname = MDNS_HOSTNAME;
+  uint8_t mac[6];
+  esp_read_mac(mac, ESP_MAC_WIFI_STA);
+  char ssid[33];
+  snprintf(ssid, sizeof(ssid), AP_SSID_PREFIX "%02X%02X%02X", mac[3], mac[4], mac[5]);
+  _apSsid = ssid;
+  _hostname = _apSsid;          // default mDNS name = SSID in lowercase, e.g. printer-cab92c
+  _hostname.toLowerCase();
+  Serial.printf("[WiFi] STA MAC: %02X:%02X:%02X:%02X:%02X:%02X  setup AP SSID: %s\n",
+                mac[0], mac[1], mac[2], mac[3], mac[4], mac[5], ssid);
 
-  // 從 NVS 讀取已儲存的認證
-  if (_loadCredentials() && _ssid.length() > 0) {
-    Serial.printf("[WiFi] Trying to connect to '%s'...\n", _ssid.c_str());
-    if (_connectStation()) {
-      Serial.printf("[WiFi] ✓ Connected! IP: %s\n", getIP().c_str());
-      _wasConnected = true;
-      _linkEpoch    = 1;
-      return;
-    }
-    Serial.println("[WiFi] ✗ Connection failed, switching to AP setup mode");
-  } else {
-    Serial.println("[WiFi] WiFi not configured, starting AP setup mode");
+  if (_loadCredentials()) {
+    // Non-blocking: attempt 1 starts now, task() counts failures and opens the AP after WIFI_AP_AFTER_FAILS.
+    Serial.printf("[WiFi] Connecting to '%s' (attempt 1/%d)...\n", _ssid.c_str(), WIFI_AP_AFTER_FAILS);
+    WiFi.mode(WIFI_STA);
+    WiFi.setHostname(_hostname.c_str());
+    _applyStationTuning();
+    WiFi.begin(_ssid.c_str(), _password.c_str());
+    _mode         = WSTATE_STATION;
+    _wasConnected = false;
+    _downSinceMs  = millis();
+    _lastRetryMs  = millis();
+    _retryMs      = WIFI_ATTEMPT_MS;
+    _failStreak   = 1;   // attempts started in this offline period
+    return;
   }
 
+  Serial.println("[WiFi] WiFi not configured, starting AP setup mode");
   _startAP();
 }
 
+void WiFiManager::_openSoftAp() {
+  WiFi.mode(WIFI_AP_STA);
+  WiFi.softAP(_apSsid.c_str(), _apPass.c_str());
+  _applyStationTuning();
+}
+
+void WiFiManager::openApManual() {
+  if (_mode != WSTATE_STATION || _fallbackAp || _manualAp) {
+    Serial.println("[WiFi] BOOT press: setup AP is already on");
+    return;
+  }
+  _openSoftAp();
+  _manualAp  = true;
+  _apOffAtMs = millis() + WIFI_MANUAL_AP_MS;
+  if (!_apOffAtMs) _apOffAtMs = 1;
+  Serial.printf("[WiFi] BOOT press: setup AP '%s' opened at http://%s (closes after %lu min idle)\n",
+                _apSsid.c_str(), WiFi.softAPIP().toString().c_str(),
+                (unsigned long)(WIFI_MANUAL_AP_MS / 60000));
+}
+
 // ---------------------------------------------------------------
-//  連線健康度
+//  Connection health
 // ---------------------------------------------------------------
 void WiFiManager::_onLinkLost() {
   _wasConnected = false;
@@ -69,7 +101,7 @@ void WiFiManager::_onLinkRegained() {
   memset(_rssiHist, 0, sizeof(_rssiHist));
   _rssiIdx = 0;
   _rssiCount = 0;
-  // 原网络回来了：后备热点不再需要（旧版一直开着，_fallbackAp 也不复位）
+  // The original network is back: fallback hotspot no longer needed (old version left it on and never reset _fallbackAp)
   if (_fallbackAp) {
     _fallbackAp = false;
     if (_apIsUp()) _apOffAtMs = millis() + (_apHasClients() ? WIFI_AP_LINGER_MS : 1);
@@ -84,7 +116,7 @@ void WiFiManager::_sampleRssi() {
   if (now - _rssiSampleMs < WIFI_RSSI_SAMPLE_MS) return;
   _rssiSampleMs = now;
   int r = WiFi.RSSI();
-  if (r == 0) return;                       // 讀不到（斷線或未關聯）
+  if (r == 0) return;                       // Can't read (disconnected or not associated)
   _rssiHist[_rssiIdx] = r;
   _rssiIdx = (uint8_t)((_rssiIdx + 1) % WIFI_RSSI_HISTORY);
   if (_rssiCount < WIFI_RSSI_HISTORY) _rssiCount++;
@@ -109,23 +141,21 @@ unsigned long WiFiManager::getOfflineMs() const {
   return millis() - _downSinceMs;
 }
 
-// 長時間連不上時開一個後備 AP —— 否則設備會徹底失聯，
-// 只能拆機重刷。（路由器改了 SSID/密碼、設備被挪遠、客戶換Wi-Fi都會遇到）
+// When unable to connect for a long time, open a fallback AP - otherwise the device goes fully dark
+// and can only be opened up and reflashed. (Router SSID/password changed, device moved away, customer switched Wi-Fi all cause this)
 void WiFiManager::_startFallbackAp() {
   _fallbackAp = true;
-  WiFi.mode(WIFI_AP_STA);
-  WiFi.softAP(AP_SSID, AP_PASSWORD);
-  _applyStationTuning();
+  _openSoftAp();
   Serial.println();
-  Serial.println("[WiFi] ⚠ Cannot reach the original network for a long time, fallback config AP enabled");
-  Serial.printf("[WiFi]   SSID: %s  Password: %s\n", AP_SSID, AP_PASSWORD);
+  Serial.printf("[WiFi] %u connection attempts failed, setup AP enabled\n", (unsigned)_failStreak);
+  Serial.printf("[WiFi]   SSID: %s\n", _apSsid.c_str());
   Serial.printf("[WiFi]   Admin page: http://%s\n", WiFi.softAPIP().toString().c_str());
   Serial.println("[WiFi]   Connect to this hotspot to reconfigure; the device keeps trying to rejoin the original network in the background.");
 }
 
-// 扫描结果拼 JSON 时 SSID 必须转义：含 " 或 \ 的 SSID 会产出非法 JSON，
-// 前端 JSON.parse 抛错后被 catch 悄悄吞掉，用户看到的就是"点击扫描没反应"。
-// （与 WebUI::_jsonEscape 同一套规则。）
+// SSIDs must be escaped when building scan-result JSON: an SSID containing " or \ produces invalid JSON,
+// the frontend's JSON.parse throws and the catch silently swallows it; the user sees "clicking Scan does nothing".
+// (Same rules as WebUI::_jsonEscape.)
 static String _escapeJsonStr(const String& s) {
   String o;
   o.reserve(s.length() + 8);
@@ -135,7 +165,7 @@ static String _escapeJsonStr(const String& s) {
     else if (c == '\n') o += "\\n";
     else if (c == '\r') o += "\\r";
     else if (c == '\t') o += "\\t";
-    else if ((uint8_t)c < 0x20) { /* 忽略控制字符 */ }
+    else if ((uint8_t)c < 0x20) { /* ignore control characters */ }
     else o += c;
   }
   return o;
@@ -146,7 +176,7 @@ void WiFiManager::task() {
   if (_mode == WSTATE_STATION) {
     if (isConnected()) {
       if (!_wasConnected) {
-        // 斷線後又連上了（可能是我們重連成功，也可能是 AP 自己回來了）
+        // Reconnected after a disconnect (either our reconnect succeeded or the AP came back by itself)
         if (_downSinceMs != 0) _onLinkRegained();
         else { _wasConnected = true; }
       }
@@ -156,63 +186,67 @@ void WiFiManager::task() {
 
       unsigned long now  = millis();
       unsigned long down = getOfflineMs();
-      // 用户正在网页上扫描/换网时暂停重连：STA 重连会逐信道找路由，
-      // 一边打断扫描（驱动拒绝），一边把连着后备热点的手机踢掉。
+      // Pause reconnecting while the user is scanning/switching networks on the web page: STA reconnect searches channel by channel,
+      // which both interrupts the scan (driver refuses) and kicks off the phone connected to the fallback hotspot.
       bool userBusy = _connActive || _connQueued || _scanInProgress || _scanWanted ||
                       (_fallbackAp && _apHasClients());
       if (!userBusy && now - _lastRetryMs >= _retryMs) {
         _lastRetryMs = now;
         _reconnectCount++;
 
+        // Still offline when the next attempt is due = the previous attempt failed.
+        if (_failStreak > 0)
+          Serial.printf("[WiFi] Attempt %u failed\n", (unsigned)_failStreak);
+        if (!_fallbackAp && _failStreak >= WIFI_AP_AFTER_FAILS) _startFallbackAp();
+
         if (_failStreak < WIFI_REASSOC_AFTER) {
-          // 第一級：讓驅動自己重連，最快， credential 不用重來
+          // Level 1: let the driver reconnect by itself, fastest, no need to redo credentials
           Serial.printf("[WiFi] Offline %lus -> trying reconnect (#%u)\n",
                         down / 1000, (unsigned)_reconnectCount);
           WiFi.reconnect();
         } else if (_failStreak < WIFI_DRIVER_RESET_AFTER || _fallbackAp) {
-          // 第二級：完整重新關聯（重新走 auth / assoc / DHCP）
-          // 后备热点开着时不做第三级：WiFi.mode(WIFI_OFF) 会连热点一起关掉，
-          // 重开后手机也得重连（issue #1：换 WiFi 时 192.168.4.1 ping 不通）。
+          // Level 2: full re-association (redo auth / assoc / DHCP)
+          // Skip level 3 while the fallback hotspot is on: WiFi.mode(WIFI_OFF) shuts the hotspot down too,
+          // and after reopening the phone has to reconnect as well (issue #1: 192.168.4.1 unpingable when switching WiFi).
           Serial.printf("[WiFi] Offline %lus -> re-associating (#%u)\n",
                         down / 1000, (unsigned)_reconnectCount);
           WiFi.disconnect(false);
           WiFi.begin(_ssid.c_str(), _password.c_str());
         } else {
-          // 第三級：整個 WiFi 驅動復位。某些路由器在客戶端長期重連失敗後
-          // 會把它拉黑一小段時間，只有重啟驅動才能跳出這個狀態。
+          // Level 3: reset the whole WiFi driver. Some routers blacklist a client for a while after it
+          // keeps failing to reconnect; only restarting the driver escapes that state.
           Serial.printf("[WiFi] Offline %lus -> resetting WiFi driver (#%u)\n",
                         down / 1000, (unsigned)_reconnectCount);
-          // 注意：WiFi.mode(WIFI_OFF) 会把 softAP 一起停掉。如果后备 AP
-          // 开着（用户正连着它改 WiFi），复位后必须立刻补开，否则设备
-          // 彻底失联，只能重启/重刷 —— 这正是"换 WiFi 点扫描后死机、
-          // ping 不通 192.168.4.1"的根因之一：后备 AP 离线 180s 开、
-          // 约 375s 时被这次复位杀掉，且 _fallbackAp 仍为 true 导致永不再开。
-          bool hadFallbackAp = _fallbackAp;
+          // Note: WiFi.mode(WIFI_OFF) also stops the softAP. If the fallback AP
+          // is on (user is connected to it changing WiFi), it must be reopened right after the reset, otherwise the device
+          // goes fully dark and can only be rebooted/reflashed - this is one root cause of "crash after clicking Scan when switching WiFi,
+          // 192.168.4.1 unpingable": fallback AP opens after 180s offline,
+          // gets killed by this reset at ~375s, and _fallbackAp stays true so it never reopens.
+          bool hadFallbackAp = _fallbackAp || _manualAp;
           WiFi.mode(WIFI_OFF);
           delay(200);
           WiFi.mode(WIFI_STA);
           _applyStationTuning();
           WiFi.begin(_ssid.c_str(), _password.c_str());
-          if (hadFallbackAp) _startFallbackAp();
+          if (hadFallbackAp) _openSoftAp();
         }
 
         _failStreak++;
-        // 指數退避：一開始積極重試，失敗多了就放慢，別在信號差的時候白耗電
-        if (_retryMs < WIFI_RETRY_MAX_MS) {
+        // Fixed interval until the AP opens (so 5 failures take ~75 s), then back off.
+        if (!_fallbackAp) {
+          _retryMs = WIFI_ATTEMPT_MS;
+        } else if (_retryMs < WIFI_RETRY_MAX_MS) {
           _retryMs *= 2;
           if (_retryMs > WIFI_RETRY_MAX_MS) _retryMs = WIFI_RETRY_MAX_MS;
         }
       }
 
-      if (!_fallbackAp && WIFI_FALLBACK_AP_MS > 0 && down > WIFI_FALLBACK_AP_MS) {
-        _startFallbackAp();
-      }
     }
   }
 
-  // ---- 配网 AP 模式：已保存过 WiFi 时后台定期试连 ----
-  // 停电后路由器比板子起得慢，旧版会永远卡在配网 AP，只能重配/重刷。
-  // 只在没有手机连着热点时试（STA 找路由要逐信道扫，会把热点上的手机踢掉）。
+  // ---- Provisioning AP mode: periodically retry the saved WiFi in the background ----
+  // After a power outage the router boots slower than the board; the old version stayed stuck in provisioning AP forever, needing reprovisioning/reflashing.
+  // Only try when no phone is on the hotspot (STA scans channel by channel to find the router, kicking phones off the hotspot).
   if (_mode == WSTATE_AP_SETUP && _ssid.length() && !_connActive && !_connQueued &&
       !_scanInProgress && !_scanWanted && !_apHasClients() &&
       millis() - _apRetryMs >= WIFI_AP_SETUP_RETRY_MS) {
@@ -223,19 +257,26 @@ void WiFiManager::task() {
     _startConnect(true);
   }
 
-  // ---- 网页配网：等 HTTP 响应先发出去（≥300ms）再动射频 ----
+  // ---- Web provisioning: wait for the HTTP response to go out first (>=300ms) before touching the radio ----
   if (_connQueued && millis() - _connStartMs >= 300) {
     _connQueued = false;
     _startConnect(false);
   }
   if (_connActive) _pollConnect();
 
-  // ---- 连上新 WiFi 后延迟关热点 ----
+  // ---- Delay turning off the hotspot after joining the new WiFi ----
   if (_apOffAtMs && (long)(millis() - _apOffAtMs) >= 0) {
     _apOffAtMs = 0;
-    if (_mode == WSTATE_STATION && isConnected() && _apIsUp()) {
+    if (_manualAp && _apHasClients()) {
+      _apOffAtMs = millis() + WIFI_MANUAL_AP_MS;      // someone is still using it
+      if (!_apOffAtMs) _apOffAtMs = 1;
+    } else if (_manualAp && !isConnected()) {
+      _manualAp   = false;                            // offline: keep it as the normal fallback AP
+      _fallbackAp = true;
+    } else if (_mode == WSTATE_STATION && isConnected() && _apIsUp() && !_fallbackAp) {
+      _manualAp = false;
       Serial.println("[WiFi] Connected to router, closing setup hotspot");
-      WiFi.softAPdisconnect(true);   // 只关 AP，STA 保留
+      WiFi.softAPdisconnect(true);   // Only turn off AP, keep STA
       _applyStationTuning();
     }
   }
@@ -244,11 +285,11 @@ void WiFiManager::task() {
 }
 
 // ---------------------------------------------------------------
-//  扫描（v2.9.7 重写）
-//  v2.9.6 的问题：前端每秒轮询一次 /api/wifi/scan，而每次请求都会在上一轮
-//  扫描完成后立刻重启扫描并把缓存清成 []——前端永远拿不到结果，射频则一直
-//  逐信道跳频，热点上的手机被踢掉，表现为"一直扫描中、ping 不通 192.168.4.1"。
-//  现在：只有 start=1 才请求扫描；轮询只读结果；用 seq 判断新结果。
+//  Scanning (rewritten in v2.9.7)
+//  v2.9.6 problem: the frontend polled /api/wifi/scan every second, and each request, right after the previous
+//  scan finished, restarted the scan and cleared the cache to [] - the frontend never got results, and the radio kept
+//  hopping channels, kicking phones off the hotspot; symptom: "always scanning, 192.168.4.1 unpingable".
+//  Now: only start=1 requests a scan; polling only reads results; seq detects new results.
 // ---------------------------------------------------------------
 void WiFiManager::_scanTask() {
   if (_scanInProgress) {
@@ -257,7 +298,7 @@ void WiFiManager::_scanTask() {
       String json = "[";
       for (int i = 0; i < n; i++) {
         String ssid = WiFi.SSID(i);
-        if (!ssid.length()) continue;              // 隐藏网络没法选，跳过
+        if (!ssid.length()) continue;              // Hidden networks can't be selected, skip
         if (json.length() > 1) json += ",";
         json += "{\"ssid\":\"" + _escapeJsonStr(ssid) + "\",";
         json += "\"rssi\":" + String(WiFi.RSSI(i)) + ",";
@@ -274,22 +315,22 @@ void WiFiManager::_scanTask() {
       WiFi.scanDelete();
       _scanInProgress = false;
       _scanErr        = true;
-      _scanSeq++;                                  // 让前端结束等待
+      _scanSeq++;                                  // Let the frontend stop waiting
       Serial.println("[WiFi] ✗ Scan failed");
     }
     return;
   }
 
   if (!_scanWanted) return;
-  if (millis() - _scanWantedMs > 15000) {          // 一直启动不了：放弃并告诉前端
+  if (millis() - _scanWantedMs > 15000) {          // Never managed to start: give up and tell the frontend
     _scanWanted = false;
     _scanErr    = true;
     _scanSeq++;
     Serial.println("[WiFi] ✗ Scan cannot start, giving up");
     return;
   }
-  if (_connActive || _connQueued) return;          // 正在连接：驱动会拒绝扫描
-  if (millis() - _scanTryMs < 1000) return;        // 启动失败时限速重试
+  if (_connActive || _connQueued) return;          // Connecting: the driver would refuse the scan
+  if (millis() - _scanTryMs < 1000) return;        // Rate-limit retries when start fails
   _scanTryMs = millis();
   if (_startScanAsync()) _scanWanted = false;
 }
@@ -311,10 +352,10 @@ String WiFiManager::scanNetworks(bool start) {
 
 bool WiFiManager::_startScanAsync() {
   WiFi.scanDelete();
-  // 开着热点时缩短每信道驻留：默认 300ms×13 信道，热点长时间不在自己信道上，
-  // 手机会判定热点丢失并断开。
+  // Shorten per-channel dwell while the hotspot is on: default 300ms x 13 channels keeps the hotspot off its channel for long,
+  // and phones decide the hotspot is lost and disconnect.
   uint32_t dwell = _apIsUp() ? WIFI_SCAN_DWELL_AP_MS : WIFI_SCAN_DWELL_STA_MS;
-  // 驱动在 STA 正在连接时会拒绝扫描（ESP_ERR_WIFI_STATE）：必须检查返回值。
+  // The driver refuses to scan while STA is connecting (ESP_ERR_WIFI_STATE): the return value must be checked.
   if (WiFi.scanNetworks(true, false, false, dwell) != WIFI_SCAN_RUNNING) {
     Serial.println("[WiFi] Scan failed to start (STA may be connecting), will retry");
     return false;
@@ -325,10 +366,10 @@ bool WiFiManager::_startScanAsync() {
 }
 
 // ---------------------------------------------------------------
-//  非阻塞配网（v2.9.7）
-//  旧版 setCredentials() 在 HTTP handler 里：先关热点 → 再阻塞 15 秒等连接 →
-//  最后才回 HTTP 响应。手机早就断了，页面永远收不到结果；输错密码还会把
-//  原来能用的配置覆盖掉。现在：立即回响应，热点全程保留，成功才写 NVS。
+//  Non-blocking provisioning (v2.9.7)
+//  The old setCredentials() ran in the HTTP handler: turn off hotspot first -> block 15 s waiting to connect ->
+//  only then send the HTTP response. The phone had long disconnected so the page never got a result; a wrong password also
+//  overwrote the previously working config. Now: respond immediately, keep the hotspot throughout, write NVS only on success.
 // ---------------------------------------------------------------
 bool WiFiManager::requestConnect(const String& ssid, const String& password) {
   if (ssid.length() == 0 || ssid.length() > 32) return false;
@@ -347,13 +388,13 @@ void WiFiManager::_startConnect(bool background) {
   _connBackground = background;
   _connActive     = true;
   _connStartMs    = millis();
-  if (_scanInProgress) {                 // 扫描和连接不能同时进行
+  if (_scanInProgress) {                 // Scanning and connecting can't run at the same time
     esp_wifi_scan_stop();
     WiFi.scanDelete();
     _scanInProgress = false;
   }
   if (!background) Serial.printf("[WiFi] Trying to connect to '%s' (hotspot stays on)...\n", _pendSsid.c_str());
-  // 热点在就保持 AP_STA，绝不在这里关热点
+  // Keep AP_STA if the hotspot is up; never turn the hotspot off here
   WiFi.mode(_apIsUp() ? WIFI_AP_STA : WIFI_STA);
   WiFi.setHostname(_hostname.c_str());
   _applyStationTuning();
@@ -371,26 +412,27 @@ void WiFiManager::_pollConnect() {
     _ssid     = _pendSsid;
     _password = _pendPass;
     _pendPass = "";
-    if (changed) _saveCredentials();     // 只有真连上了才落盘
+    if (changed) _saveCredentials();     // Persist only if actually connected
     _mode         = WSTATE_STATION;
     _wasConnected = true;
     _downSinceMs  = 0;
     _failStreak   = 0;
     _retryMs      = WIFI_RETRY_MIN_MS;
     _fallbackAp   = false;
+    _manualAp     = false;
     _linkEpoch++;
     if (!_connBackground) _connState = CONN_OK;
     Serial.printf("[WiFi] ✓ Connected '%s'! IP: %s\n", _ssid.c_str(), getStaIP().c_str());
     if (_apIsUp()) {
-      // 有人连着热点（正在配网的手机）就多留一会儿，让页面拿到新 IP；否则立即关
+      // If someone is on the hotspot (the phone doing provisioning), keep it a while so the page gets the new IP; otherwise turn off now
       _apOffAtMs = millis() + (_apHasClients() ? WIFI_AP_LINGER_MS : 1);
       if (!_apOffAtMs) _apOffAtMs = 1;
     }
     return;
   }
 
-  // 密码错 / 找不到网络会较快给出明确状态；否则等到超时。
-  // 后台试连期间有手机连上热点 → 立即放弃，别让 STA 跳信道把手机踢掉。
+  // Wrong password / network not found give a clear status fairly quickly; otherwise wait until timeout.
+  // If a phone joins the hotspot during a background attempt -> give up immediately, don't let STA channel-hop and kick it off.
   bool hardFail = (el > 6000) && (st == WL_CONNECT_FAILED || st == WL_NO_SSID_AVAIL);
   if (_connBackground && _apHasClients()) hardFail = true;
   if (!hardFail && el < WIFI_CONNECT_TIMEOUT_MS) return;
@@ -403,7 +445,7 @@ void WiFiManager::_pollConnect() {
     Serial.printf("[WiFi] ✗ Connection to '%s' failed (status=%d), keeping previous config\n", _pendSsid.c_str(), (int)st);
   }
   if (_mode == WSTATE_STATION && _ssid.length()) {
-    // 原来在用的网络还在：回到正常重连流程
+    // The previously used network is still there: return to the normal reconnect flow
     _lastRetryMs = 0;
     WiFi.begin(_ssid.c_str(), _password.c_str());
   }
@@ -428,20 +470,16 @@ String WiFiManager::getIP() const {
   return "0.0.0.0";
 }
 
-void WiFiManager::reconnect() {
-  if (_mode == WSTATE_STATION) {
-    WiFi.disconnect();
-    delay(500);
-    _connectStation();
-  }
-}
 
 bool WiFiManager::_loadCredentials() {
-  _prefs.begin(NVS_NAMESPACE, true);  // 唯讀
+  _prefs.begin(NVS_NAMESPACE, true);  // Read-only
   _ssid = _prefs.getString(NVS_KEY_SSID, "");
   _password = _prefs.getString(NVS_KEY_PASS, "");
-  _hostname = _prefs.getString(NVS_KEY_HOSTNAME, MDNS_HOSTNAME);
+  String host = _prefs.getString(NVS_KEY_HOSTNAME, "");
+  if (host.length() && host != MDNS_HOSTNAME) _hostname = host;  // old default "printserver" = not set
+  _apPass   = _prefs.getString(NVS_KEY_AP_PASS, AP_PASSWORD);
   _prefs.end();
+  if (_apPass.length() < 8 || _apPass.length() > 63) _apPass = AP_PASSWORD;  // softAP rejects others
 
   return _ssid.length() > 0;
 }
@@ -450,41 +488,16 @@ void WiFiManager::_saveCredentials() {
   _prefs.begin(NVS_NAMESPACE, false);
   _prefs.putString(NVS_KEY_SSID, _ssid);
   _prefs.putString(NVS_KEY_PASS, _password);
-  _prefs.putString(NVS_KEY_HOSTNAME, _hostname);
   _prefs.end();
   Serial.println("[WiFi] Credentials saved to NVS");
 }
 
-bool WiFiManager::_connectStation() {
-  WiFi.mode(WIFI_STA);
-  WiFi.setHostname(_hostname.c_str());
-  _applyStationTuning();
-  WiFi.begin(_ssid.c_str(), _password.c_str());
-
-  // 等待連線，最多 15 秒
-  int retries = 30;
-  while (WiFi.status() != WL_CONNECTED && retries-- > 0) {
-    delay(500);
-    Serial.print(".");
-  }
-  Serial.println();
-
-  if (WiFi.status() == WL_CONNECTED) {
-    _mode = WSTATE_STATION;
-    return true;
-  }
-
-  WiFi.disconnect();
-  return false;
-}
-
 void WiFiManager::_startAP() {
   WiFi.mode(WIFI_AP_STA);
-  WiFi.softAP(AP_SSID, AP_PASSWORD);
+  WiFi.softAP(_apSsid.c_str(), _apPass.c_str());
   _mode = WSTATE_AP_SETUP;
 
   Serial.printf("[WiFi] AP mode started\n");
-  Serial.printf("[WiFi] SSID: %s\n", AP_SSID);
-  Serial.printf("[WiFi] Password: %s\n", AP_PASSWORD);
+  Serial.printf("[WiFi] SSID: %s\n", _apSsid.c_str());
   Serial.printf("[WiFi] Setup page: http://%s\n", WiFi.softAPIP().toString().c_str());
 }

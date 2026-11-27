@@ -2,16 +2,16 @@
 #include "printer_db.h"
 #include "crashlog.h"
 #include <string.h>
-#include "esp_task_wdt.h"   // _awaitXfer 在长等待期间需要重置看门狗，避免 loop() 被阻塞触发 panic 重启
+#include "esp_task_wdt.h"   // _awaitXfer must reset the watchdog during long waits so a blocked loop() doesn't trigger a panic reboot
 
 static inline size_t szmin(size_t a, size_t b) { return a < b ? a : b; }
 
 // ---------------------------------------------------------------------------
-// 打印机身份识别 —— 通用设计，不绑定任何品牌
+// Printer identification -- generic design, not tied to any brand
 //
-// 优先级：已知 VID:PID 机型库 → IEEE 1284 Device ID → USB 字符串 → 厂商 VID → 通用名。
-// 机型库有名称时跳过额外 EP0 探测；Q_NO_CTRL 机型不主动探测控制通道。
-// SDK 的 timeout_ms 尚不支持，EP0 软件等待超时后必须保留请求，直到真实完成回调。
+// Priority: known VID:PID model DB -> IEEE 1284 Device ID -> USB strings -> vendor VID -> generic name.
+// Skip extra EP0 probing when the model DB has a name; Q_NO_CTRL models don't actively probe the control channel.
+// SDK timeout_ms is not yet supported; after an EP0 software wait timeout the request must be kept until the real completion callback.
 // ---------------------------------------------------------------------------
 UsbPrinter::UsbPrinter()
   : _state(PRINTER_DISCONNECTED),
@@ -44,8 +44,8 @@ bool UsbPrinter::begin() {
   }
 
 #if ENABLE_BIDIR_PASSTHROUGH
-  // 双向回读环形缓冲。构造函数里不能做动态分配（全局对象在 heap 就绪前就构造了），
-  // 所以放在 begin() 里。
+  // Bidirectional readback ring buffer. No dynamic allocation in the constructor (global objects are constructed before the heap is ready),
+  // so it's done in begin().
   if (_rxBuf == nullptr) {
     _rxBuf = (uint8_t*)malloc(USB_RX_BUFFER_SIZE);
     if (_rxBuf == nullptr) Serial.println("[USB] IN readback buffer allocation failed, bidirectional status unavailable");
@@ -62,10 +62,10 @@ bool UsbPrinter::begin() {
     return false;
   }
 
-  // ⚠️ 本 IDF 版本的 usb_host_client_config_t 只支持**异步**模式：
-  //    头文件里 is_synchronous 的注释明写 "Set to false for now"，
-  //    而那个 union 里也只有 async 一个成员（没有同步模式的字段）。
-  //    → 同步模式这条路在本 IDF 上根本不存在，别再试。
+  // ⚠️ This IDF version's usb_host_client_config_t only supports **async** mode:
+  //    the header's comment on is_synchronous explicitly says "Set to false for now",
+  //    and that union has only the async member (no field for sync mode).
+  //    -> sync mode simply doesn't exist on this IDF; don't try again.
   usb_host_client_config_t clientConfig = {
     .is_synchronous = false,
     .max_num_event_msg = 5,
@@ -85,20 +85,20 @@ bool UsbPrinter::begin() {
 }
 
 // ---------------------------------------------------------------
-// 只在 USB Host 任务里跑。拿不到锁就直接跳过本轮——
-// 绝不与转发任务并发调用 usb_host_client_handle_events()。
+// Runs only in the USB Host task. If the lock isn't available, skip this round --
+// never call usb_host_client_handle_events() concurrently with the forwarding task.
 // ---------------------------------------------------------------
-// OTA 写 flash 期间断开打印机（v2.6.6）
+// Disconnect the printer while OTA writes flash (v2.6.6)
 //
-// 为什么必须断：写 flash 期间 flash cache 被禁用，此时从 flash 取指令执行就 panic。
-// USB 驱动的代码就在 flash 上 —— 只要 USB 侧有任何活动（哪怕只是
-// usb_host_client_handle_events 里读一下事件队列）就可能撞上。
-// 断开设备后 IDF 内部的 usbHostTask 没有设备要处理，panic 概率大幅下降。
+// Why disconnect: flash cache is disabled while writing flash; fetching instructions from flash then panics.
+// USB driver code is in flash -- any USB-side activity (even just
+// reading the event queue in usb_host_client_handle_events) may hit it.
+// After disconnecting, IDF's internal usbHostTask has no device to handle, greatly reducing panic odds.
 //
-// ⚠️ 必须由 USB Host 任务自己去关：
-//    · 在别的任务里直接调 _closeDevice() → 和 USB 任务并发调 usb_host API，出事
-//    · 先挂起 USB 任务再关 → 它可能正持有 _usbLock，挂起即死锁
-//    所以这里只置标志，由 task() 在 USB 任务上下文里执行。
+// ⚠️ Must be closed by the USB Host task itself:
+//    - calling _closeDevice() directly from another task -> concurrent usb_host API calls with the USB task, breaks
+//    - suspending the USB task then closing -> it may hold _usbLock, suspending deadlocks
+//    So only a flag is set here; task() performs it in USB task context.
 // ---------------------------------------------------------------
 void UsbPrinter::requestCloseForOta() {
   _otaCloseDone = false;
@@ -116,14 +116,14 @@ void UsbPrinter::task() {
     return;
   }
 
-  // 关闭重试也要推进库事件与 client 回调，否则拔出/取消完成可能无法收敛。
+  // Close retries must also pump library events and client callbacks, else unplug/cancel completion may never converge.
   uint32_t evFlags = 0;
   markStageQ("ev-lib", __LINE__);
   usb_host_lib_handle_events(0, &evFlags);
   markStageQ("ev-cli", __LINE__);
   usb_host_client_handle_events(_clientHandle, 0);
 
-  // OTA 请求断开设备：先处理关闭，不执行恢复和新传输。
+  // OTA requested device disconnect: handle close first, no recovery or new transfers.
   if (_otaClosePending) {
     _closeDevice();
     _otaCloseDone = (_deviceHandle == nullptr);
@@ -133,7 +133,7 @@ void UsbPrinter::task() {
     return;
   }
 
-  // 在任务上下文里执行打开/关闭，绝不在事件回调中做（见 _handleClientEvent）
+  // Perform open/close in task context, never in the event callback (see _handleClientEvent)
   if (_closePending) {
     _closeDevice();
   } else if (_openPending) {
@@ -145,9 +145,9 @@ void UsbPrinter::task() {
     _resumeInStream();
     markStageQ("ev-poll", __LINE__);
     _pollStatusIfNeeded();
-    // 控制通道曾超时但已收到迟到完成回调。若打印机名仍为空，
-    // 每隔 60 秒重试一次身份识别，让本应响应 Device ID 的机型（如 HP）在恢复后
-    // 能重新显示正确型号，而无需重新插拔。
+    // Control channel timed out earlier but a late completion callback arrived. If the printer name is still empty,
+    // retry identification every 60 s so models that should answer Device ID (e.g. HP) can, after recovery,
+    // show the correct model again without replugging.
     if (!_inStreamSuspended && _state == PRINTER_READY && !_ctrlHung && ctrlAllowed() &&
         _deviceHandle != nullptr && _pi.mdl.length() == 0) {
       unsigned long now = millis();
@@ -158,10 +158,10 @@ void UsbPrinter::task() {
       }
     }
 
-    // IN 回读重试（v2.6.4）：STALL/CRC 中断后到期恢复。
-    // EJL 1284.4 是双向协议，打印机每收一个包就回一个 ACK；主机不读的话
-    // 打印机的 ACK 缓冲会塞满、然后直接 NAK 批量 OUT，作业就卡死了。
-    // 重试前必须清掉端点 HALT，否则刚挂上就又 STALL。
+    // IN readback retry (v2.6.4): resume on expiry after a STALL/CRC abort.
+    // EJL 1284.4 is a bidirectional protocol; the printer returns an ACK for every packet; if the host doesn't read,
+    // the printer's ACK buffer fills up and then it NAKs bulk OUT, and the job hangs.
+    // Must clear endpoint HALT before retrying, otherwise it STALLs again right after submission.
     if (!_inStreamSuspended && !_inStopping && !_closing && !_closePending && !_bulkXfer &&
         !_bulkClearEp && _inStreamDisabled && _inRetryAtMs != 0 &&
         (long)(millis() - _inRetryAtMs) >= 0 && _inXfer == nullptr) {
@@ -194,11 +194,11 @@ void UsbPrinter::_handleClientEvent(const usb_host_client_event_msg_t* m) {
     case USB_HOST_CLIENT_EVENT_NEW_DEV:
       Serial.printf("[USB] New device detected, address %d\n", m->new_dev.address);
       markStage("new-dev", __LINE__);
-      // 仅置标志，真正打开延后到 task() 循环里做。
-      // 原因：本回调由 usb_host_client_handle_events() 内部触发，若在此直接同步
-      // 执行 _openDevice()（其内部又会调用 usb_host_client_handle_events 等待传输
-      // 完成），会造成重入，破坏 USB 主机内部状态，导致后续 ISR/任务访问坏数据而
-      // panic 重启。所以必须回到任务主循环上下文再操作。
+      // Only set a flag; the actual open is deferred to the task() loop.
+      // Reason: this callback is fired from inside usb_host_client_handle_events(); synchronously running
+      // _openDevice() here (which itself calls usb_host_client_handle_events to wait for transfer
+      // completion) would re-enter, corrupt USB host internal state, and later ISR/task accesses to bad data
+      // cause a panic reboot. So it must go back to the task main-loop context.
       if (_state == PRINTER_DISCONNECTED && _deviceHandle == nullptr && !_closing && !_openPending) {
         _openPendingAddr = m->new_dev.address;
         _openPending = true;
@@ -262,8 +262,8 @@ bool UsbPrinter::_openDevice(uint8_t devAddr) {
   }
   markStage("desc-ok", __LINE__);
 
-  // 字符串描述符缓存清空。真正的身份识别放到 claim 接口之后，
-  // 由 _resolveIdentity() 统一按优先级处理。
+  // Clear the string descriptor cache. Real identification happens after claiming the interface,
+  // handled uniformly by priority in _resolveIdentity().
   _strMfg = _strProd = _strSer = "";
 
   if (!_findPrinterInterface()) {
@@ -281,26 +281,26 @@ bool UsbPrinter::_openDevice(uint8_t devAddr) {
   }
   markStage("claim-ok", __LINE__);
 
-  // 身份识别统一放在 claim 接口之后：GET_DEVICE_ID 的 wIndex 需要接口号。
-  // 顺序很关键 —— 旧实现先读字符串描述符，打印机一 NAK 就置 _ctrlHung，
-  // 导致后面真正能拿到型号的 Device ID 请求被直接跳过。改为统一入口。
+  // Identification is done after claiming the interface: GET_DEVICE_ID's wIndex needs the interface number.
+  // Order matters -- the old code read string descriptors first; one printer NAK set _ctrlHung,
+  // causing the Device ID request that would actually yield the model to be skipped. Now a single entry point.
   _resolveIdentity();
   markStage("ident-ok", __LINE__);
 
 #if ENABLE_PORT_STATUS_POLL
-  // 该机型被登记为"不应答控制传输"时，连端口状态请求也不要发。
+  // When this model is registered as "doesn't answer control transfers", don't send port status requests either.
   if (ctrlAllowed()) _getPortStatus();
 #else
-  _portPollDisabled = true;   // raw 打印不需要 IEEE1284 状态，默认不碰这个可选请求
+  _portPollDisabled = true;   // raw printing doesn't need IEEE1284 status; by default don't touch this optional request
 #endif
   markStage("port-ok", __LINE__);
 
-  // 身份识别/状态查询会派发事件，期间拔出时不能再回写 READY。
+  // Identification/status queries dispatch events; if unplugged meanwhile, must not write READY back.
   if (_closing || _closePending || !_ui.attached) {
     _closeDevice();
     return false;
   }
-  _startInStream();           // 开启 IN 回读（没有 IN 端点的单向机自动跳过）
+  _startInStream();           // start IN readback (unidirectional printers without IN endpoint are skipped automatically)
   markStage("in-ok", __LINE__);
 
   _state = PRINTER_READY;
@@ -311,16 +311,16 @@ bool UsbPrinter::_openDevice(uint8_t devAddr) {
 
 // ---------------------------------------------------------------
 // ---------------------------------------------------------------
-// 接口选择：多级候选 + 打分，不再死盯着标准打印机类 0x07。
+// Interface selection: multi-level candidates + scoring, no longer fixated on standard printer class 0x07.
 //
-// 为什么要放宽 —— 只认 0x07 会把"货真价实但描述符不标准"的打印机直接判死。
-// 最硬的证据来自 Linux ipp-usb 源码：部分惠普 MFP（LaserJet MFP M426fdn、
-// ColorLaserJet MFP M278-M281 等）的 IPP-over-USB 用的是**非标准**组合
-// 255/9/1。它们确实是打印机，却不符合 07/01/xx。
+// Why relax it -- accepting only 0x07 would reject "genuine printers with non-standard descriptors" outright.
+// The hardest evidence comes from Linux ipp-usb source: some HP MFPs (LaserJet MFP M426fdn,
+// Color LaserJet MFP M278-M281 etc.) use a **non-standard** combination for IPP-over-USB:
+// 255/9/1. They are real printers but don't match 07/01/xx.
 //
-// 同时必须防止在复合设备里抢错接口：一体机身上往往还有 HID 按键、
-// Mass Storage 读卡器、Imaging(PTP) 扫描头、厂商固件升级口。
-// 这些类一律显式排除，只有拿到"真打印机凭据"的接口才允许入选。
+// We must also avoid grabbing the wrong interface on composite devices: MFPs often also have HID buttons,
+// Mass Storage card readers, Imaging (PTP) scanner heads, vendor firmware update ports.
+// These classes are explicitly excluded; only interfaces with "real printer credentials" may be selected.
 // ---------------------------------------------------------------
 struct IfaceCandidate {
   uint8_t  num;
@@ -330,18 +330,18 @@ struct IfaceCandidate {
   int      score;
 };
 
-// 明确不可能承载打印业务的接口类（复合设备里最常见的"搭车"接口）
+// Interface classes that clearly cannot carry printing (the most common "hitchhiker" interfaces in composite devices)
 static bool isDefinitelyNotPrinterClass(uint8_t cls) {
   switch (cls) {
     case 0x01:  // Audio
     case 0x02:  // Communications / CDC
-    case 0x03:  // HID（物理按键、触摸屏）
-    case 0x06:  // Imaging（PTP/MTP —— 扫描头 / 相机）
-    case 0x08:  // Mass Storage（读卡器）
+    case 0x03:  // HID (physical buttons, touchscreen)
+    case 0x06:  // Imaging (PTP/MTP -- scanner head / camera)
+    case 0x08:  // Mass Storage (card reader)
     case 0x09:  // Hub
     case 0x0A:  // CDC Data
     case 0x0B:  // Smart Card
-    case 0x0D:  // Content Security（固件加密狗）
+    case 0x0D:  // Content Security (firmware dongle)
     case 0x0E:  // Video
     case 0x10:  // Audio/Video
       return true;
@@ -365,8 +365,8 @@ bool UsbPrinter::_findPrinterInterface() {
   uint16_t totalLen = cfg->wTotalLength;
   int offset = 0;
 
-  // 是否获授权接管厂商私有接口：必须同时满足"机型库放了行"与"确实是已知打印机厂商"，
-  // 双凭据是为了不让非打印机设备被误接管。
+  // Authorized to take over vendor-specific interfaces: requires both "model DB allows it" and "is a known printer vendor";
+  // dual credentials prevent non-printer devices from being taken over by mistake.
   const bool allowVendor = printerTestFlag(_ui.vid, _ui.pid, Q_VENDOR_IFACE, false) &&
                            isKnownPrinterVendor(_ui.vid);
 
@@ -383,7 +383,7 @@ bool UsbPrinter::_findPrinterInterface() {
       if (d->bLength < sizeof(usb_intf_desc_t)) return false;
       const usb_intf_desc_t* itf = (const usb_intf_desc_t*)d;
 
-      // DEVLIST 每个接口只记录一次；当前 claim 仅支持 alternate setting 0。
+      // DEVLIST records each interface only once; current claim supports only alternate setting 0.
       if (itf->bAlternateSetting != 0) { offset += d->bLength; continue; }
       if (!seen[itf->bInterfaceNumber] && _ifaceCount < 255) {
         seen[itf->bInterfaceNumber] = true;
@@ -400,7 +400,7 @@ bool UsbPrinter::_findPrinterInterface() {
       c.sub   = itf->bInterfaceSubClass;
       c.proto = itf->bInterfaceProtocol;
 
-      // 扫描本接口下的端点，直到遇到下一个接口描述符
+      // scan endpoints under this interface until the next interface descriptor
       int eo = offset + d->bLength;
       int found = 0;
       while (eo + 2 <= totalLen && found < itf->bNumEndpoints) {
@@ -425,13 +425,13 @@ bool UsbPrinter::_findPrinterInterface() {
         eo += d2->bLength;
       }
 
-      // --- 打分：分数决定最终接管谁 ---
+      // --- Scoring: the score decides which one gets claimed ---
       int score;
-      if (c.epOut == 0)                              score = 0;    // 没有 Bulk OUT，一切都免谈
+      if (c.epOut == 0)                              score = 0;    // no Bulk OUT, nothing to discuss
       else if (c.cls == USB_CLASS_PRINTER)           score = (c.proto == USB_PROTOCOL_IPPUSB) ? 100 : 90;
       else if (isDefinitelyNotPrinterClass(c.cls))   score = 0;
-      else if (c.cls == 0xFF && allowVendor)         score = 60;   // 惠普 MFP 的 255/9/1 之类
-      else if (allowVendor)                          score = 20;   // 其他未知类，仅在授权厂商下尝试
+      else if (c.cls == 0xFF && allowVendor)         score = 60;   // HP MFP 255/9/1 and similar
+      else if (allowVendor)                          score = 20;   // other unknown classes, only tried for authorized vendors
       else                                           score = 0;
       c.score = score;
 
@@ -519,7 +519,7 @@ void UsbPrinter::_closeDevice() {
       usb_host_lib_handle_events(0, &flags);
       usb_host_client_handle_events(_clientHandle, pdMS_TO_TICKS(5));
     }
-    // 没有完成回调就不能 free，也不能丢弃设备句柄；下一轮继续派发和关闭。
+    // Can't free without a completion callback, nor drop the device handle; next round keeps dispatching and closing.
     if (_ctrlXfer || _bulkXfer || _inXfer) { _closePending = true; return; }
     if (_ifaceClaimed) {
       if (usb_host_interface_release(_clientHandle, _deviceHandle, _ifaceNum) != ESP_OK) {
@@ -565,7 +565,7 @@ void UsbPrinter::_clearDeviceInfo() {
   _strMfg = ""; _strProd = ""; _strSer = "";
 }
 
-// 所有调用及回调派发均在 _usbLock 下；回调只匹配自己所属的 transfer。
+// All calls and callback dispatch are under _usbLock; callbacks only match their own transfer.
 static int transferErrno(usb_transfer_status_t status) {
   switch (status) {
     case USB_TRANSFER_STATUS_COMPLETED: return 0;
@@ -609,7 +609,7 @@ void UsbPrinter::_onXferDone(usb_transfer_t* t) {
   if (!control && t != _bulkXfer) return;
   (control ? _ctrlDone : _bulkDone) = true;
   if (control ? _ctrlDetached : _bulkDetached) {
-    // bulk 的 HALT 留给任务/提交路径清除，完成回调不调用可阻塞端点 API。
+    // bulk HALT is left for the task/submit path to clear; completion callback doesn't call blocking endpoint APIs.
     (control ? _ctrlXfer : _bulkXfer) = nullptr;
     (control ? _ctrlDetached : _bulkDetached) = false;
     if (control) _ctrlHung = false;
@@ -633,7 +633,7 @@ bool UsbPrinter::_awaitXfer(usb_transfer_t* t, uint32_t timeout_ms, bool require
 void UsbPrinter::_releaseXfer(usb_transfer_t* t) {
   bool control = (t == _ctrlXfer);
   if (!control && t != _bulkXfer) {
-    // 提交失败：从未进入驱动队列，不计为待回收传输。
+    // Submit failed: never entered the driver queue, not counted as pending reclaim.
     usb_host_transfer_free(t);
     return;
   }
@@ -645,7 +645,7 @@ void UsbPrinter::_releaseXfer(usb_transfer_t* t) {
   bool& detached = control ? _ctrlDetached : _bulkDetached;
   if (!detached) { detached = true; ++_leakedXfers; }
   if (control) _ctrlHung = true;
-  // EP0 没有公开取消 API；禁止用 endpoint_clear 伪装取消。
+  // EP0 has no public cancel API; don't fake a cancel with endpoint_clear.
 }
 
 bool UsbPrinter::_clearBulkHalt() {
@@ -669,7 +669,7 @@ void UsbPrinter::_releaseBulkXfer(usb_transfer_t* t) {
   _clearBulkHalt();
 }
 
-// 是否发送 ZLP 由现有机型策略决定，SDK 也提供可选 ZERO_PACK 标志。
+// Whether to send ZLP is decided by existing model policy; the SDK also offers an optional ZERO_PACK flag.
 bool UsbPrinter::_sendZlp() {
   if (_deviceHandle == nullptr || _epOut == 0 || _bulkXfer || _closing) return false;
   usb_transfer_t* t = nullptr;
@@ -714,7 +714,7 @@ bool UsbPrinter::_getDeviceId() {
 
 // ---------------------------------------------------------------
 void UsbPrinter::_parseDeviceId() {
-  // 形如: MFG:EPSON;CMD:ESCPL2,BDC,D4;MDL:Stylus Photo 1390;CLS:PRINTER;DES:...
+  // e.g.: MFG:EPSON;CMD:ESCPL2,BDC,D4;MDL:Stylus Photo 1390;CLS:PRINTER;DES:...
   _pi.mfg = _pi.mdl = _pi.cmd = _pi.cls = _pi.des = _pi.sern = "";
 
   int start = 0;
@@ -736,30 +736,30 @@ void UsbPrinter::_parseDeviceId() {
     start = sc + 1;
   }
 
-  // 兜底（厂商 VID / 字符串描述符 / 通用名）统一交给 _resolveIdentity() 处理，
-  // 这里只负责解析 Device ID 本身的键值。
+  // Fallbacks (vendor VID / string descriptors / generic name) are all handled by _resolveIdentity(),
+  // this only parses the Device ID key-value pairs.
 }
 
 // ---------------------------------------------------------------
-// 统一解析「制造商 / 型号」，通用优先级见本文件顶部注释。
-// 必须在 claim 接口之后调用：GET_DEVICE_ID 的 wIndex 需要接口号。
+// Unified "manufacturer / model" resolution; generic priority described at the top of this file.
+// Must be called after claiming the interface: GET_DEVICE_ID's wIndex needs the interface number.
 // ---------------------------------------------------------------
 void UsbPrinter::_resolveIdentity() {
-  // 整段持 _infoLock：其他任务通过 getPrinterInfoCopy() 读 _pi。
-  // 期间可能有 ~1.5s 控制传输，读者拿不到锁会用自己上次的副本。
+  // Hold _infoLock throughout: other tasks read _pi via getPrinterInfoCopy().
+  // Control transfers may take ~1.5s meanwhile; readers that can't get the lock use their last copy.
   if (_infoLock) xSemaphoreTake(_infoLock, portMAX_DELAY);
   const char* profName = printerProfileName(_ui.vid, _ui.pid);
   bool gotModel = false;
 
-  // 机型库有名称时避免额外 EP0 探测；控制超时会阻止后续请求，直到真实完成。
+  // Avoid extra EP0 probing when the model DB has a name; a control timeout blocks later requests until real completion.
   if (profName) {
     _pi.mdl = String(profName);
     gotModel = true;
     Serial.printf("[USB] Identified by printer DB: %s\n", _pi.mdl.c_str());
   }
 
-  // 2) IEEE 1284 Device ID —— 机型库没登记时尝试读取标准身份信息。
-  //    对「机型库里登记为不应答控制传输」的机型直接跳过，免得白白悬挂一个 transfer。
+  // 2) IEEE 1284 Device ID -- try reading standard identity info when the model DB has no entry.
+  //    Skip models registered as "doesn't answer control transfers", to avoid needlessly hanging a transfer.
   if (!gotModel && ctrlAllowed() && !_ctrlHung) {
     if (_getDeviceId() && _pi.mdl.length()) {
       gotModel = true;
@@ -767,7 +767,7 @@ void UsbPrinter::_resolveIdentity() {
     }
   }
 
-  // 3) USB 字符串描述符（仅当控制通道仍然健康、且该机型允许控制传输时才尝试）
+  // 3) USB string descriptors (only if the control channel is still healthy and the model allows control transfers)
   if (!gotModel && ctrlAllowed() && !_ctrlHung) {
     if (_idxProd) _getStringDesc(_idxProd, _strProd);
     if (_idxMfg)  _getStringDesc(_idxMfg,  _strMfg);
@@ -779,11 +779,11 @@ void UsbPrinter::_resolveIdentity() {
     }
   }
 
-  // 4) 制造商兜底：Device ID 的 MFG → 字符串描述符 → 厂商 VID 表 → VID:xxxx
+  // 4) Manufacturer fallback: Device ID MFG -> string descriptor -> vendor VID table -> VID:xxxx
   if (_pi.mfg.length() == 0)
     _pi.mfg = _strMfg.length() ? _strMfg : _guessVendor(_ui.vid);
 
-  // 5) 型号兜底：至少让用户看到 VID:PID，方便照着往 printer_db.cpp 里补表
+  // 5) Model fallback: at least show VID:PID so the user can add it to printer_db.cpp
   if (_pi.mdl.length() == 0) {
     char buf[32];
     snprintf(buf, sizeof(buf), "USB Printer %04X:%04X", _ui.vid, _ui.pid);
@@ -819,14 +819,14 @@ void UsbPrinter::_pollStatusIfNeeded() {
   if (now - _lastPollMs < STATUS_POLL_MS) return;
   _lastPollMs = now;
   if (!_inStreamSuspended && (_state == PRINTER_READY || _state == PRINTER_BUSY)) {
-    // 少数机型不支持该请求，失败则静默降级，网页显示「状态不可读」
+    // A few models don't support this request; on failure silently degrade, web page shows "status unreadable"
     _getPortStatus();
   }
 }
 
-// 单块批量写入。调用者必须已持有 _usbLock。
-// 抽出来的原因：自愈流程要用"短等待"的方式写几个字节做收尾，而正式作业用
-// USB_XFER_TIMEOUT_MS 的长等待 —— 逻辑一样，只有等待上限不同。
+// Single-chunk bulk write. Caller must already hold _usbLock.
+// Extracted because: self-recovery writes a few tail bytes with a "short wait", while real jobs use
+// the long USB_XFER_TIMEOUT_MS wait -- same logic, only the wait limit differs.
 bool UsbPrinter::_writeChunk(const uint8_t* data, size_t len, size_t& sentOut,
                              int& stOut, uint32_t waitMs) {
   sentOut = 0;
@@ -864,8 +864,8 @@ int UsbPrinter::sendData(const uint8_t* data, size_t length, uint32_t timeoutMs)
   if (_usbLock == nullptr) return -1;
   if (length == 0) return 0;
 
-  // 打印机"叫不应"的冷却保护期：立刻失败返回，绝不再傻等 30 秒把 loop() 堵死。
-  // 否则 Windows 后台不停重试失败作业，会让网页 / API / OTA 全部长时间无响应。
+  // Cooldown when the printer "won't answer": fail immediately, never wait 30 s again blocking loop().
+  // Otherwise Windows keeps retrying failed jobs in the background, making web / API / OTA unresponsive for long.
   if (_stallUntilMs != 0) {
     if ((long)(_stallUntilMs - millis()) > 0) {
       _txErrors++;
@@ -876,7 +876,7 @@ int UsbPrinter::sendData(const uint8_t* data, size_t length, uint32_t timeoutMs)
     _stallUntilMs = 0;
   }
 
-  // 拿到锁才算独占 USB client，避免与 usb task 并发
+  // Only holding the lock means exclusive USB client access, avoiding concurrency with the usb task
   if (xSemaphoreTake(_usbLock, pdMS_TO_TICKS(2000)) != pdTRUE) {
     _txErrors++;
     _setLastError("USB bus busy, lock timeout");
@@ -891,7 +891,7 @@ int UsbPrinter::sendData(const uint8_t* data, size_t length, uint32_t timeoutMs)
   size_t total = 0;
   int rc = 0;
 
-  // 每份作业重新计一次自愈额度
+  // Reset the self-recovery budget for each job
   _recoverInJob = 0;
 
   while (total < length) {
@@ -904,13 +904,13 @@ int UsbPrinter::sendData(const uint8_t* data, size_t length, uint32_t timeoutMs)
     int    st   = 0;
     bool   ok   = _writeChunk(data + total, chunk, sent, st, timeoutMs);
 
-    // 写不动先别急着判死：很可能是打印机被上一个半截作业卡住了。
-    // 达到阈值就先自愈一次，然后**原地重试**这一块 —— 救回来的话本次作业还能继续，
-    // 用户完全无感（否则只能人工断电，这也是本版本要解决的核心痛点）。
+    // Can't write? Don't declare it dead yet: most likely the printer is stuck on a previous half-finished job.
+    // On reaching the threshold self-recover once, then **retry this chunk in place** -- if recovered, the job continues,
+    // fully transparent to the user (else only a power cycle helps; this is the core pain point this version solves).
     //
-    // 注意：下面一旦判定失败就 break 退出本次作业，所以阈值太高会导致
-    // "一份作业里根本凑不满次数、第一次失败的作业必然被牺牲"。
-    // USB_RECOVER_AFTER 必须保持 1：一写不动就立刻自愈并重试。
+    // Note: once failure is determined below we break out of this job, so too high a threshold means
+    // "a job never accumulates enough attempts, and the first failing job is always sacrificed".
+    // USB_RECOVER_AFTER must stay 1: self-recover and retry as soon as a write stalls.
     if (!ok) {
       _recoverTrigger++;
 #if USB_RECOVER_ENABLED && USB_RECOVER_RETRY
@@ -918,8 +918,8 @@ int UsbPrinter::sendData(const uint8_t* data, size_t length, uint32_t timeoutMs)
           _recoverInJob < USB_RECOVER_MAX_PER_JOB) {
         _recoverTrigger = 0;
         _recoverInJob++;
-        // 自愈成功就地重试这一块：救回来本次作业就能接着走，用户完全无感。
-        // （锁已在手，所以调的是无锁版本 _recoverLocked）
+        // On successful self-recovery retry this chunk in place: if recovered the job continues, fully transparent to the user.
+        // (lock already held, so the lock-free version _recoverLocked is called)
         if (_recoverLocked()) {
           ok = _writeChunk(data + total, chunk, sent, st, timeoutMs);
         }
@@ -941,14 +941,14 @@ int UsbPrinter::sendData(const uint8_t* data, size_t length, uint32_t timeoutMs)
       rc = -4;
       break;
     }
-    _consecTimeouts = 0;   // 只要有一块成功，就认定打印机恢复正常
+    _consecTimeouts = 0;   // any successful chunk means the printer is considered back to normal
     _recoverTrigger = 0;
     total += sent;
-    if (sent == 0) break;   // 防呆，避免死循环
+    if (sent == 0) break;   // safety guard against an infinite loop
 
-    // 数据长度是端点包长(MPS)整数倍时，补一个 ZLP 终止本次批量传输（见 _sendZlp 注释）。
-    // 注意：必须用请求发出去的 chunk 判断，而非实际回传的 sent。
-    // 少数老机把 ZLP 当成错误，已在机型库里登记 Q_NO_ZLP 的会跳过。
+    // When data length is a multiple of the endpoint packet size (MPS), append a ZLP to end this bulk transfer (see _sendZlp comment).
+    // Note: must judge by the requested chunk, not the actually returned sent.
+    // A few old models treat ZLP as an error; those registered with Q_NO_ZLP in the model DB are skipped.
     if (wantsZlp() && (chunk % _epOutMps == 0)) {
       _sendZlp();
     }
@@ -963,12 +963,12 @@ int UsbPrinter::sendData(const uint8_t* data, size_t length, uint32_t timeoutMs)
 }
 
 // ---------------------------------------------------------------
-// 网页软复位遵守 Q_NO_CTRL；无响应的 EP0 请求保留到完成，期间禁止新控制请求。
+// Web soft reset honors Q_NO_CTRL; unresponsive EP0 requests are kept until completion, new control requests blocked meanwhile.
 bool UsbPrinter::softReset() {
   if (_deviceHandle == nullptr || _ctrlHung) return false;
   if (!ctrlAllowed()) {
-    // _lastError 与 sendData() 里其他写入点在同一个 _usbLock 保护下，
-    // 这里也必须持锁再写，否则与打印任务并发写同一个 String 会崩。
+    // _lastError is protected by the same _usbLock as the other write points in sendData(),
+    // so the lock must be held here too, else concurrent writes to the same String with the print task crash.
     if (xSemaphoreTake(_usbLock, pdMS_TO_TICKS(1000)) == pdTRUE) {
       _setLastError("This printer model does not respond to control transfers (listed in printer DB), soft reset unavailable; "
                    "power-cycle the printer to recover");
@@ -983,9 +983,9 @@ bool UsbPrinter::softReset() {
   return ok;
 }
 
-// 打印机类软复位：走 EP0 发 IEEE-1284 SOFT_RESET（bRequest=0x02）。
-// 请求经 EP0 发送，不依赖 bulk OUT；是否恢复打印状态取决于设备实现。
-// 调用者必须已持有 _usbLock。
+// Printer-class soft reset: send IEEE-1284 SOFT_RESET (bRequest=0x02) via EP0.
+// Request goes over EP0, independent of bulk OUT; whether print state recovers depends on the device.
+// Caller must already hold _usbLock.
 bool UsbPrinter::_classSoftResetLocked() {
   if (!ctrlAllowed()) return false;
   return _controlTransferLocked(0x21, USB_PRINTER_SOFT_RESET, 0, _ifaceNum,
@@ -993,27 +993,27 @@ bool UsbPrinter::_classSoftResetLocked() {
 }
 
 // ---------------------------------------------------------------
-// 故障自愈。
+// Fault self-recovery.
 //
-// 为什么需要：打印机被"半截作业"卡住时，会一直 NAK 批量 OUT —— 它认为作业还没收完，
-// 数据憋在输入 FIFO 里既不打印也不丢弃，于是什么都写不进去。过去唯一的解法是
-// 人工拔电，很伤人：用户看到的就是"打印失灵"，而且管理界面还一起陪葬。
+// Why needed: a printer stuck on a "half-finished job" keeps NAKing bulk OUT -- it thinks the job isn't fully received,
+// data sits in the input FIFO neither printed nor discarded, so nothing can be written. Previously the only fix was
+// manually pulling power, which is painful: the user sees "printing broken", and the admin UI goes down with it.
 //
-// 三步走，从"最不打扰"到"最狠"：
-//   1. 清端点 HALT —— 上一个被取消的传输可能给设备留了 STALL，撤掉它；
-//   2. EP0 上发打印机类 SOFT_RESET —— 不碰已堵死的批量管道，标准指令，
-//      用来清掉悬空的作业、复位页状态机、释放输入 FIFO。
-//      遵守 ctrlAllowed() 和 _ctrlHung，不绕过控制通道保护。
-//   3. 批量管道若能写进去，再补一套"收尾序列"：
-//      UEL → @PJL EOJ → UEL → ESC E(PCL 复位) → ESC @(ESC/P 初始化)。
-//      半截 PJL/PCL 作业正是主机型(GDI)打印机最常见的卡住原因 —— 显式给个
-//      "作业结束"它才会收尾。注意这与"作业开头别发 ESC @"并不冲突：
-//      那条规则防的是污染正常作业流，这里是作业已经废掉之后的收尸。
-//      ⚠️ 只对不标 Q_NO_ESC_RESET 的机型做：HP @PJL 流、Epson EJL 1284.4
-//         封包流的字节是有语义的，塞这套 PJL/PCL 字节只会破坏帧同步。
-//         这类机型靠步骤 2 的 SOFT_RESET 复位就够了。
+// Three steps, from "least intrusive" to "most aggressive":
+//   1. Clear endpoint HALT -- a previously cancelled transfer may have left a STALL on the device; remove it;
+//   2. Send printer-class SOFT_RESET on EP0 -- doesn't touch the jammed bulk pipe, standard command,
+//      used to clear dangling jobs, reset the page state machine, release the input FIFO.
+//      Honors ctrlAllowed() and _ctrlHung, doesn't bypass control channel protection.
+//   3. If the bulk pipe accepts writes, append a "tail sequence":
+//      UEL -> @PJL EOJ -> UEL -> ESC E(PCL reset) -> ESC @(ESC/P init).
+//      Half-finished PJL/PCL jobs are the most common hang cause on host-based (GDI) printers -- explicitly giving
+//      "end of job" lets them finish. Note this doesn't conflict with "don't send ESC @ at job start":
+//      that rule prevents polluting a normal job stream; here we clean up after the job is already dead.
+//      ⚠️ Only for models not flagged Q_NO_ESC_RESET: HP @PJL streams, Epson EJL 1284.4
+//         packet stream bytes carry semantics; injecting these PJL/PCL bytes only breaks frame sync.
+//         For such models step 2's SOFT_RESET is enough.
 //
-// 调用者必须已持有 _usbLock（sendData 是在持锁途中调用的，不能重复申请）。
+// Caller must already hold _usbLock (sendData calls this while holding the lock; can't acquire again).
 // ---------------------------------------------------------------
 bool UsbPrinter::_recoverLocked() {
 #if !USB_RECOVER_ENABLED
@@ -1027,32 +1027,32 @@ bool UsbPrinter::_recoverLocked() {
   Serial.println("[USB] Printer unresponsive, attempting auto-recovery (no power cycle)...");
   markStage("recover", __LINE__);
 
-  // 先停常驻 IN，禁止取消回调在恢复期间续传；尚未完成就交给 task 后续处理。
+  // First stop resident IN so cancel callbacks can't resubmit during recovery; if not yet complete, leave it to task.
   _stopInStream();
   if (_inXfer || _closing || _closePending) return false;
   if (usb_host_endpoint_halt(_deviceHandle, _epOut) != ESP_OK) return false;
   _bulkClearEp = _epOut;
   if (usb_host_endpoint_flush(_deviceHandle, _epOut) != ESP_OK || !_clearBulkHalt()) return false;
 
-  // EP0 软复位遵守机型策略和挂起守卫，软件超时不代表取消或永久泄漏。
+  // EP0 soft reset honors model policy and hang guard; a software timeout doesn't mean cancel or permanent leak.
   bool clsOk = false;
   if (!_ctrlHung && ctrlAllowed()) {
     clsOk = _classSoftResetLocked();
   }
-  // 后续写入仍持锁，不能等 task 才恢复需要并行接收 ACK 的常驻 IN。
+  // Subsequent writes still hold the lock; can't wait for task to restore the resident IN needed to receive ACKs in parallel.
   _resumeInStream();
 
-  // --- 步骤 3：批量管道能写进去的话，补一套收尾序列 ---
-  // ⚠️ 只对"认裸 ESC 字节"的机型做。Q_NO_ESC_RESET（HP @PJL 流、1390 的
-  //    EJL 1284.4 / Remote Mode）的字节流是自描述/带帧结构的，往里塞 UEL /
-  //    @PJL EOJ / ESC E / ESC @ 只会破坏帧同步，让卡死的机器死得更透。
-  //    这类机型的复位完全靠步骤 2 的 SOFT_RESET。
-  // ⚠️ 纯透传机型（Q_PASSTHROUGH）**连步骤 3 都不做** —— 固件一个字都不许加。
-  //    1390 走 EJL 1284.4，往里灌 PJL/PCL 字节等于往封包流里掺垃圾。
+  // --- Step 3: if the bulk pipe accepts writes, append a tail sequence ---
+  // ⚠️ Only for models that "accept raw ESC bytes". Q_NO_ESC_RESET (HP @PJL streams, the 1390's
+  //    EJL 1284.4 / Remote Mode) byte streams are self-describing/framed; injecting UEL /
+  //    @PJL EOJ / ESC E / ESC @ only breaks frame sync, making the hung machine even more dead.
+  //    Such models rely entirely on step 2's SOFT_RESET.
+  // ⚠️ Pure passthrough models (Q_PASSTHROUGH) **skip even step 3** -- firmware may not add a single byte.
+  //    The 1390 uses EJL 1284.4; pouring PJL/PCL bytes in is mixing garbage into the packet stream.
   static const uint8_t kUel[]     = {0x1B, '%', '-', '1', '2', '3', '4', '5', 'X'};
   static const uint8_t kPjlEoj[]  = "@PJL EOJ\n";
-  static const uint8_t kPclReset[] = {0x1B, 'E'};   // PCL 打印机复位
-  static const uint8_t kEscAt[]    = {0x1B, '@'};   // ESC/P 打印机初始化
+  static const uint8_t kPclReset[] = {0x1B, 'E'};   // PCL printer reset
+  static const uint8_t kEscAt[]    = {0x1B, '@'};   // ESC/P printer init
 
   bool   injectOk = !printerTestFlag(_ui.vid, _ui.pid, Q_NO_ESC_RESET, false)
                      && !passthrough();
@@ -1071,7 +1071,7 @@ bool UsbPrinter::_recoverLocked() {
     Serial.println("[USB] Skipping tail sequence injection: this model uses a packetized/self-describing data stream or pure passthrough mode");
   }
 
-  // 不管成不成，先解除快速失败冷却，让下一次作业/重试能立刻再试
+  // Regardless of outcome, clear the fast-fail cooldown so the next job/retry can try immediately
   _consecTimeouts = 0;
   _recoverTrigger = 0;
   _stallUntilMs   = 0;
@@ -1103,10 +1103,10 @@ bool UsbPrinter::failRecoverAllowed() const {
 }
 
 // ---------------------------------------------------------------
-// --- 双向回读：从 Bulk IN 端点取回打印机的应答 ---
+// --- Bidirectional readback: fetch printer replies from the Bulk IN endpoint ---
 int UsbPrinter::readData(uint8_t* buf, size_t maxLen) {
   if (_rxBuf == nullptr || maxLen == 0) return 0;
-  // 取不到锁就直接返回 0：回读绝不能阻塞转发主流程。
+  // If the lock isn't available return 0 immediately: readback must never block the main forwarding flow.
   if (xSemaphoreTake(_usbLock, pdMS_TO_TICKS(5)) != pdTRUE) return 0;
   size_t n = 0;
   while (n < maxLen && _rxTail != _rxHead) {
@@ -1121,9 +1121,9 @@ void UsbPrinter::_startInStream() {
 #if ENABLE_BIDIR_PASSTHROUGH
   if (_deviceHandle == nullptr || _epIn == 0 || _closing || _closePending || _inStopping) return;
   if (!bidirAllowed() || _inXfer != nullptr || _bulkXfer || _bulkClearEp || _inHalted) return;
-  // USB/IP 接管期间不让常驻 IN 流重启（端点要留给 URB 用）
+  // Don't let the resident IN stream restart while USB/IP has taken over (the endpoint is reserved for URBs)
   if (_inStreamSuspended) return;
-  // 允许在"曾被禁用但已到期重试"的情况下重新挂载
+  // Allow re-arming when "previously disabled but retry time has come"
   if (_inStreamDisabled && _inRetryAtMs == 0) return;
 
   size_t sz = _epInMps;
@@ -1196,7 +1196,7 @@ void UsbPrinter::_stopInStream() {
     if (!_inXfer && !_closing && !_closePending && _inHalted &&
         usb_host_endpoint_clear(_deviceHandle, _epIn) == ESP_OK) _inHalted = false;
   }
-  // 回调可能已释放并清空；若仍在飞，保留指针直至迟到回调。
+  // The callback may have freed and cleared it; if still in flight, keep the pointer until the late callback.
   if (_inXfer && !_inBusy) {
     usb_host_transfer_free(_inXfer);
     _inXfer = nullptr;
@@ -1204,29 +1204,29 @@ void UsbPrinter::_stopInStream() {
   _rxHead = _rxTail = 0;
 }
 
-// --- 机型特征库驱动的行为开关 ---
-// 未登记过的机型回退到 config.h 的全局默认值，保证"不知道也不至于出错"。
+// --- Behavior switches driven by the model quirk DB ---
+// Unregistered models fall back to config.h global defaults, so "unknown still won't break".
 //
-// 纯透传模式（Q_PASSTHROUGH）：固件一个字都不许往打印机嘴里塞。
-// 适用于自带完整收尾协议的高精度机型（实测 Epson 1390 走 EJL 1284.4 /
-// ESC/P2 Remote Mode，驱动自己发 "REMOTE1" + "JE BC=1 00" + ESC 00 00 00）。
-// 固件多塞一个裸 FF 就是"作业结束后又开一页"——用户看到的正是
-// "打印纸直接出来了，上面没内容"。
+// Pure passthrough mode (Q_PASSTHROUGH): firmware may not inject a single byte into the printer.
+// For high-precision models with their own full job-end protocol (tested: Epson 1390 uses EJL 1284.4 /
+// ESC/P2 Remote Mode; the driver itself sends "REMOTE1" + "JE BC=1 00" + ESC 00 00 00).
+// One extra raw FF from firmware means "another page after the job ended" -- what the user sees is
+// "a sheet comes out with nothing on it".
 bool UsbPrinter::passthrough() const {
   return printerTestFlag(_ui.vid, _ui.pid, Q_PASSTHROUGH, false);
 }
 bool UsbPrinter::wantsEscReset() const {
-  if (passthrough()) return false;          // 纯透传：作业头不许插 ESC @
+  if (passthrough()) return false;          // pure passthrough: no ESC @ inserted at job start
   return printerTriFlag(_ui.vid, _ui.pid, Q_WANT_ESC_RESET, Q_NO_ESC_RESET,
                         JOB_RESET_ON_CONNECT != 0);
 }
 bool UsbPrinter::wantsFormfeed() const {
-  if (passthrough()) return false;          // 纯透传：作业尾不许补 FF
+  if (passthrough()) return false;          // pure passthrough: no FF appended at job end
   return printerTriFlag(_ui.vid, _ui.pid, Q_WANT_FORMFEED, Q_NO_FORMFEED,
                         JOB_APPEND_FORMFEED != 0);
 }
 PrinterTailPolicy UsbPrinter::tailPolicy() const {
-  // 纯透传：作业尾一个字都不补（驱动自己收尾）
+  // pure passthrough: append nothing at job end (driver handles the tail)
   if (passthrough()) return TAIL_NONE;
   uint16_t f = 0;
   if (printerFlags(_ui.vid, _ui.pid, &f)) {
@@ -1237,12 +1237,12 @@ PrinterTailPolicy UsbPrinter::tailPolicy() const {
 }
 bool UsbPrinter::textTestPageSupported() const {
   if (printerTestFlag(_ui.vid, _ui.pid, Q_NO_TEXT_TESTPAGE, false)) return false;
-  // 收尾策略是 TAIL_NONE 意味着"驱动自己收尾"——也就是页面描述语言类（PCLm/PDF/PS/PJL），
-  // 这类主机型一律不认纯文本，测试页发过去只会把它卡住。
+  // Tail strategy TAIL_NONE means "driver handles the tail" -- i.e. page description language types (PCLm/PDF/PS/PJL),
+  // such host-based models never accept plain text; sending the test page would just jam them.
   return tailPolicy() != TAIL_NONE;
 }
-// 注意 Q_NO_* 这类"禁止"标志的默认值必须是 false —— 查不到该机型时
-// 代表"没有理由去禁用"，而不是"禁用"。
+// Note: Q_NO_* "forbid" flags must default to false -- when the model isn't found
+// it means "no reason to disable", not "disable".
 bool UsbPrinter::wantsZlp() const {
   return !printerTestFlag(_ui.vid, _ui.pid, Q_NO_ZLP, false);
 }
@@ -1287,7 +1287,7 @@ String UsbPrinter::getStatusText() const {
 
 
 // ===============================================================
-//  USB/IP 控制/bulk 转发实验路径；尚未完成 Linux/CUPS 端到端验收。
+//  USB/IP control/bulk forwarding experimental path; Linux/CUPS end-to-end acceptance not yet done.
 // ===============================================================
 
 bool UsbPrinter::getIfaceInfo(int idx, uint8_t& cls, uint8_t& sub, uint8_t& proto) const {
@@ -1319,7 +1319,7 @@ bool UsbPrinter::setInStreamSuspended(bool on) {
     ok = (!_inXfer && !_inHalted && !_bulkXfer && !_ctrlXfer && !_ctrlHung &&
           !_closing && !_closePending && _deviceHandle && _clearBulkHalt());
   } else {
-    // raw bulk 尚未回收时保持停止守卫，避免与常驻 IN 抢占同一端点。
+    // While raw bulk isn't reclaimed yet keep the stop guard, avoiding contention with resident IN for the same endpoint.
     _clearBulkHalt();
     _resumeInStream();
   }
@@ -1327,9 +1327,9 @@ bool UsbPrinter::setInStreamSuspended(bool on) {
   return ok;
 }
 
-// 通用控制传输：USB/IP 的 URB 控制传输直接调它。
-// 关键点：**不能**像 _getStringDesc 那样写死 bmRequestType/wValue ——
-// Linux 会发各种请求（GET_DESCRIPTOR / SET_CONFIGURATION / GET_STATUS …）。
+// Generic control transfer: USB/IP URB control transfers call this directly.
+// Key point: must **not** hardcode bmRequestType/wValue like _getStringDesc --
+// Linux sends all kinds of requests (GET_DESCRIPTOR / SET_CONFIGURATION / GET_STATUS ...).
 int UsbPrinter::controlTransferRaw(uint8_t bmRequestType, uint8_t bRequest,
                                    uint16_t wValue, uint16_t wIndex,
                                    uint8_t* data, uint16_t wLength, uint32_t timeoutMs) {
@@ -1363,11 +1363,11 @@ int UsbPrinter::_controlTransferLocked(uint8_t bmRequestType, uint8_t bRequest,
   if (!isIn && wLength) memcpy(t->data_buffer + setupLen, data, wLength);
   t->device_handle = _deviceHandle;
   t->bEndpointAddress = isIn ? 0x80 : 0;
-  t->num_bytes = totalLen;  // SDK 控制传输使用单个 SETUP + DATA 缓冲。
-  t->timeout_ms = timeoutMs;  // SDK 尚不支持，仅作记录；等待由事件循环计时。
+  t->num_bytes = totalLen;  // SDK control transfers use a single SETUP + DATA buffer.
+  t->timeout_ms = timeoutMs;  // not yet supported by SDK, recorded only; waiting is timed by the event loop.
   esp_err_t err = _submitXfer(t, true);
   if (err != ESP_OK) {
-    usb_host_transfer_free(t);  // 未提交，不在飞，也不计入保留计数。
+    usb_host_transfer_free(t);  // not submitted, not in flight, not counted as retained.
     return submitErrno(err);
   }
   bool done = _awaitXfer(t, timeoutMs, false);
@@ -1380,7 +1380,7 @@ int UsbPrinter::_controlTransferLocked(uint8_t bmRequestType, uint8_t bRequest,
       else if (actual > totalLen) rc = -75;
       else {
         rc = actual - setupLen;
-        // 仅 COMPLETED 且 actual 在 SETUP..SETUP+wLength 范围时拷贝，且先拷贝后释放。
+        // Copy only if COMPLETED and actual is within SETUP..SETUP+wLength, and copy before freeing.
         if (isIn && rc) memcpy(data, t->data_buffer + setupLen, rc);
       }
     }
@@ -1393,7 +1393,7 @@ int UsbPrinter::_controlTransferLocked(uint8_t bmRequestType, uint8_t bRequest,
   return rc;
 }
 
-// 按 URB 精确做一次批量传输（不依赖常驻 IN 流）。
+// Perform exactly one bulk transfer per URB (independent of the resident IN stream).
 int UsbPrinter::bulkTransferRaw(uint8_t ep, uint8_t* data, uint16_t len, bool isIn,
                                 uint32_t timeoutMs) {
   if (!_usbLock || !_clientHandle) return -19;
@@ -1403,7 +1403,7 @@ int UsbPrinter::bulkTransferRaw(uint8_t ep, uint8_t* data, uint16_t len, bool is
   if (_bulkXfer || (isIn && _inXfer)) { xSemaphoreGive(_usbLock); return -110; }
   if (ep != (isIn ? _epIn : _epOut) || !(ep & 0x0F) ||
       bool(ep & 0x80) != isIn || (len && !data)) { xSemaphoreGive(_usbLock); return -22; }
-  // 不为对齐而扩大主机请求，避免吞掉超出 URB 长度的数据。
+  // Don't enlarge the host request for alignment, to avoid swallowing data beyond the URB length.
   if (isIn && (!_epInMps || len % _epInMps)) { xSemaphoreGive(_usbLock); return -22; }
   usb_transfer_t* t = nullptr;
   if (usb_host_transfer_alloc(len ? len : 1, 0, &t) != ESP_OK) {

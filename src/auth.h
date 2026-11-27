@@ -2,14 +2,14 @@
 #define AUTH_H
 
 // ============================================================
-//  管理后台鉴权
+//  Admin authentication
 //
-//  · 账号密码存 NVS，密码本身不落盘：落盘的是 SHA-256(salt + 明文)，
-//    salt 是设备上电时随机生成的 16 字节随机数。
-//  · 登录成功发一个随机会话令牌，写进 HttpOnly Cookie（浏览器 JS 读不到，
-//    XSS 也偷不走），令牌只在内存里，重启即失效。
-//  · 连续输错会指数退避锁定，避免被暴力猜密码。
-//  · 出厂默认密码登录后会被强制要求修改，不允许带着默认口令上线。
+//  - Credentials stored in NVS, the password itself never hits flash: what is stored is SHA-256(salt + plaintext),
+//    salt is a 16-byte random number generated on the device.
+//  - Successful login issues a random session token, written into an HttpOnly Cookie (browser JS can't read it,
+//    XSS can't steal it); the token lives only in memory and is invalidated by reboot.
+//  - Repeated wrong passwords trigger exponential-backoff lockout, preventing brute-force guessing.
+//  - After logging in with the factory default password a change is forced; going live with the default is not allowed.
 // ============================================================
 
 #include <Arduino.h>
@@ -18,18 +18,18 @@
 class Auth {
 public:
   void begin();
-  // 主循环里跑：会话过期清理、BOOT 键恢复出厂检测
+  // Runs in the main loop: session expiry cleanup, BOOT key factory-reset detection
   void task();
 
   bool hasCustomPassword() const { return _customPass; }
   String getUser() const { return _user; }
 
-  // 登录成功返回令牌；失败时 errOut 里给人类可读的原因
+  // Returns a token on successful login; on failure errOut holds a human-readable reason
   bool login(const String& username, const String& password, String& tokenOut, String& errOut);
   void logout(const String& token);
-  bool validate(const String& token);          // 命中就顺带刷新最后活跃时间
+  bool validate(const String& token);          // On hit, also refreshes the last-active time
   bool changePassword(const String& oldPass, const String& newPass, String& errOut);
-  bool clearPassword();                        // 恢复出厂默认（BOOT 键长按触发）
+  bool clearPassword();                        // Restore factory default (triggered by long-pressing BOOT)
 
   uint32_t      activeSessions() const { return _activeSessions; }
   uint32_t      failCount() const { return _failCount; }
@@ -54,7 +54,7 @@ private:
   unsigned long _lockUntilMs;
   unsigned long _lockDurationMs;
 
-  // BOOT 键长按恢复出厂
+  // BOOT key long-press factory reset
   unsigned long _holdStartMs;
 
   void   _loadOrCreate();

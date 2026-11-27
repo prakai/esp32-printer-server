@@ -5,9 +5,9 @@
 #include <string.h>
 
 // ============================================================
-//  USB/IP 服务端（v2.8.0）
-//  协议格式见 usbip_server.h 的详细注释。
-//  USB/IP 头为网络大端；嵌入的原始 USB SETUP 16 位字段为小端。
+//  USB/IP server (v2.8.0)
+//  See the detailed comments in usbip_server.h for the protocol format.
+//  USB/IP headers are network big-endian; 16-bit fields of the embedded raw USB SETUP are little-endian.
 // ============================================================
 
 #define USBIP_VERSION        0x0111
@@ -27,18 +27,18 @@
 #define USBIP_DIR_OUT        0
 #define USBIP_DIR_IN         1
 
-// URB 头 48 字节
+// URB header is 48 bytes
 #define URB_HDR_LEN          48
-// 控制传输数据阶段上限（Linux 枚举的 GET_DESCRIPTOR(config) 常用 4096）
+// Upper limit for the control transfer data stage (Linux enumeration's GET_DESCRIPTOR(config) commonly uses 4096)
 #define USBIP_CTRL_MAX_LEN   4096
-// RET_SUBMIT / RET_UNLINK 头也是 48 字节
+// RET_SUBMIT / RET_UNLINK headers are also 48 bytes
 #define RET_HDR_LEN          48
 
-// 设备信息固定部分 312 字节 + 每个接口 4 字节
+// Fixed device info part is 312 bytes + 4 bytes per interface
 #define DEVINFO_FIXED_LEN    312
 #define IFACE_INFO_LEN       4
 
-// --- 大端写入辅助 ---
+// --- Big-endian write helpers ---
 static inline void put16(uint8_t* p, uint16_t v) {
   p[0] = (uint8_t)(v >> 8); p[1] = (uint8_t)(v);
 }
@@ -91,7 +91,7 @@ void UsbIpServer::task() {
     _acceptClient();
     return;
   }
-  // 有客户端时读一个报文
+  // Read one message when a client is connected
   uint8_t peek;
   int r = recv(_clientFd, &peek, 1, MSG_PEEK | MSG_DONTWAIT);
   if (r == 0) { _closeClient(); return; }
@@ -119,7 +119,7 @@ bool UsbIpServer::_acceptClient() {
 void UsbIpServer::_closeClient() {
   if (_clientFd >= 0) { close(_clientFd); _clientFd = -1; }
   if (_attached) {
-    // 把 Bulk IN 端点还给打印机（恢复常驻回读流）
+    // Give the Bulk IN endpoint back to the printer (resume the resident read-back stream)
     _printer.setInStreamSuspended(false);
     _attached = false;
     Serial.println("[USBIP] Client disconnected, USB returned to print service");
@@ -155,23 +155,23 @@ bool UsbIpServer::_writeAll(const uint8_t* buf, size_t len) {
 }
 
 // ---------------------------------------------------------------
-//  设备信息块：312 字节固定部分 + 每个接口 4 字节
+//  Device info block: 312-byte fixed part + 4 bytes per interface
 // ---------------------------------------------------------------
 uint32_t UsbIpServer::_buildDeviceInfo(uint8_t* out, uint32_t outCap, bool includeInterfaces) {
   if (outCap < DEVINFO_FIXED_LEN) return 0;
   memset(out, 0, DEVINFO_FIXED_LEN);
   const UsbInfo& ui = _printer.getUsbInfo();
 
-  // path[256]：空即可，Linux 不用它
-  // busid[32]：必须和 IMPORT 请求里的 busid 一致
+  // path[256]: empty is fine, Linux doesn't use it
+  // busid[32]: must match the busid in the IMPORT request
   char busid[32] = {0};
   snprintf(busid, sizeof(busid), "%d-%d", 1, (int)ui.devAddr);
   memcpy(out + 256, busid, strnlen(busid, 32));
 
   put32(out + 288, 1);          // busnum
   put32(out + 292, ui.devAddr);  // devnum
-  // speed：Full-Speed = 2
-  put32(out + 296, 2);  // ESP32-S3 此链路导出为 FullSpeed，与 bcdUSB 无关。
+  // speed: Full-Speed = 2
+  put32(out + 296, 2);  // ESP32-S3 exports this link as FullSpeed, independent of bcdUSB.
   put16(out + 300, ui.vid);
   put16(out + 302, ui.pid);
   put16(out + 304, ui.bcdDevice);
@@ -203,7 +203,7 @@ bool UsbIpServer::getExportInfo(uint16_t& vid, uint16_t& pid, int& ifaces) {
 }
 
 // ---------------------------------------------------------------
-//  操作报文（未 attach 阶段）
+//  Operation messages (not-attached phase)
 // ---------------------------------------------------------------
 void UsbIpServer::_handleOperation() {
   uint8_t hdr[8];
@@ -239,7 +239,7 @@ void UsbIpServer::_handleOperation() {
     const bool healthy = !_printer.isCtrlHung() && _printer.getLeakedXfers() == 0;
     bool canExport = validBusid && _printer.isReady() && _printer.getUsbInfo().attached &&
                      _printer.ctrlAllowed() && healthy;
-    // 在成功 IMPORT 前确认常驻 IN 已真正完成取消，不与 URB 抢端点。
+    // Before a successful IMPORT, confirm the resident IN has really finished cancelling, so it doesn't compete with URBs for the endpoint.
     if (canExport) {
       canExport = _printer.setInStreamSuspended(true);
       if (!canExport) _printer.setInStreamSuspended(false);
@@ -290,7 +290,7 @@ bool UsbIpServer::_sendImportReply(bool ok) {
 }
 
 // ---------------------------------------------------------------
-//  URB 报文（attach 之后）
+//  URB messages (after attach)
 // ---------------------------------------------------------------
 void UsbIpServer::_handleUrb() {
   uint8_t h[URB_HDR_LEN];
@@ -318,11 +318,11 @@ void UsbIpServer::_handleUrb() {
   if (dir > USBIP_DIR_IN || ep > 15 || xferLen > 64 * 1024) {
     ++_errCount;
     _sendRetSubmit(seqnum, -22, NULL, 0);
-    _closeClient();  // 无法安全确定/消费报文载荷，断开防止帧错位。
+    _closeClient();  // Cannot safely determine/consume the message payload; disconnect to prevent frame misalignment.
     return;
   }
-  // OUT 方向：先消费有界载荷；随后拒绝请求也不会残留数据破坏下一帧。
-  // ISO 描述符尾部不受支持，直接关闭连接，不能把尾部当下一条 URB。
+  // OUT direction: consume the bounded payload first; rejecting the request afterwards then leaves no data to corrupt the next frame.
+  // ISO descriptor trailers are unsupported; close the connection directly, the trailer must not be treated as the next URB.
   uint32_t packets = get32(&h[32]);
   if (packets != 0 && packets != 0xFFFFFFFF) {
     ++_errCount;
@@ -330,7 +330,7 @@ void UsbIpServer::_handleUrb() {
     _closeClient();
     return;
   }
-  // OUT 方向：报文后面跟着 transfer_buffer_length 字节的数据
+  // OUT direction: the message is followed by transfer_buffer_length bytes of data
   uint8_t* outBuf = NULL;
   if (dir == USBIP_DIR_OUT && xferLen > 0) {
     outBuf = (uint8_t*)malloc(xferLen);
@@ -342,18 +342,18 @@ void UsbIpServer::_handleUrb() {
 
   _urbCount++;
   if (ep == 0) {
-    // ---- 控制传输 ----
-    // Linux 侧格式（drivers/usb/usbip/vhci_tx.c + usbip_common.h）：
-    //   base.ep     = usb_pipeendpoint(urb->pipe)  → **端点号，不含方向位**（EP0 = 0）
-    //   base.direction = usb_pipein(...) ? USBIP_DIR_IN : USBIP_DIR_OUT → 方向在独立字段
-    //   cmd_submit.setup[8] → 8 字节 SETUP 包（偏移 40）
+    // ---- Control transfer ----
+    // Linux-side format (drivers/usb/usbip/vhci_tx.c + usbip_common.h):
+    //   base.ep     = usb_pipeendpoint(urb->pipe)  → **endpoint number, without direction bit** (EP0 = 0)
+    //   base.direction = usb_pipein(...) ? USBIP_DIR_IN : USBIP_DIR_OUT → direction is a separate field
+    //   cmd_submit.setup[8] → 8-byte SETUP packet (offset 40)
     const uint8_t* setup = &h[40];
     uint8_t bmRequestType = setup[0];
     uint8_t bRequest      = setup[1];
     uint16_t wValue       = get16le(&setup[2]);
     uint16_t wIndex       = get16le(&setup[4]);
     uint16_t wLength      = get16le(&setup[6]);
-    const bool isIn = (bmRequestType & 0x80) != 0;   // 0x80 = IN 方向位
+    const bool isIn = (bmRequestType & 0x80) != 0;   // 0x80 = IN direction bit
 
     int invalid = 0;
     if ((dir == USBIP_DIR_IN) != isIn || xferLen != wLength) invalid = -22;
@@ -364,7 +364,7 @@ void UsbIpServer::_handleUrb() {
       _sendRetSubmit(seqnum, invalid, NULL, 0);
       return;
     }
-    // 不改写 SETUP 的 wLength，也不截断原始请求。
+    // Do not rewrite the SETUP wLength, and do not truncate the original request.
     const uint16_t want = wLength;
     uint8_t* resp = NULL;
     if (isIn && want > 0) {
@@ -377,14 +377,14 @@ void UsbIpServer::_handleUrb() {
       }
     }
 
-    // 软件最多等待 3 秒，期间驱动 USB 事件；超时不代表底层 EP0 已取消。
+    // Software waits at most 3 seconds, servicing USB events meanwhile; a timeout does not mean the underlying EP0 has been cancelled.
     int rc = _printer.controlTransferRaw(bmRequestType, bRequest, wValue, wIndex,
                                          isIn ? resp : outBuf, want, 3000);
     if (rc < 0) {
       _errCount++;
       if (resp) free(resp);
       if (outBuf) free(outBuf);
-      _sendRetSubmit(seqnum, rc, NULL, 0);  // 保留负 Linux errno。
+      _sendRetSubmit(seqnum, rc, NULL, 0);  // Preserve the negative Linux errno.
       return;
     }
     if (outBuf) free(outBuf);
@@ -393,18 +393,18 @@ void UsbIpServer::_handleUrb() {
     return;
   }
 
-  // ---- 批量传输 ----
+  // ---- Bulk transfer ----
   uint8_t  epAddr = (uint8_t)(ep & 0x7F);
   const bool isIn = (dir == USBIP_DIR_IN);
   if (isIn) epAddr |= 0x80;
 
-  // static：usbip 服务是单任务单连接，4KB 放栈上叠加 usb_host 调用链有溢栈风险
+  // static: the usbip service is single-task single-connection; 4KB on the stack plus the usb_host call chain risks stack overflow
   static uint8_t buf[4096];
   if (xferLen > sizeof(buf)) {
     if (outBuf) free(outBuf);
     ++_errCount;
     _sendRetSubmit(seqnum, -75, NULL, 0);
-    return;  // 不把超长 bulk 请求伪装成成功的短请求。
+    return;  // Do not disguise an oversized bulk request as a successful short request.
   }
   uint16_t len = (uint16_t)xferLen;
   if (isIn) {
@@ -412,7 +412,7 @@ void UsbIpServer::_handleUrb() {
     if (rc < 0) { _errCount++; _sendRetSubmit(seqnum, rc, NULL, 0); return; }
     _sendRetSubmit(seqnum, 0, buf, (uint32_t)rc);
   } else {
-    // 零长度 OUT 也必须提交，不能未发送 ZLP 就报告成功。
+    // A zero-length OUT must also be submitted; success must not be reported without sending the ZLP.
     int rc = _printer.bulkTransferRaw(epAddr, outBuf, len, false, 15000);
     free(outBuf);
     if (rc < 0) { _errCount++; _sendRetSubmit(seqnum, rc, NULL, 0); return; }
@@ -432,9 +432,9 @@ void UsbIpServer::_sendRetSubmit(uint32_t seqnum, int32_t status,
   put32(&h[20], (uint32_t)status);
   put32(&h[24], len);            // actual_length
   put32(&h[28], 0);              // start_frame
-  put32(&h[32], 0xFFFFFFFF);     // number_of_packets（非 ISO）
+  put32(&h[32], 0xFFFFFFFF);     // number_of_packets (non-ISO)
   put32(&h[36], 0);              // error_count
-  // h[40..47] setup —— 应答里不用，全 0
+  // h[40..47] setup -- unused in replies, all 0
   _writeAll(h, sizeof(h));
   if (data != NULL && len > 0) _writeAll(data, len);
 }

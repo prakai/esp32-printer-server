@@ -8,24 +8,24 @@
 
 enum WifiState {
   WSTATE_NONE,
-  WSTATE_AP_SETUP,   // 設定用 AP 模式
-  WSTATE_STATION     // 已連線到家用 WiFi
+  WSTATE_AP_SETUP,   // Provisioning AP mode
+  WSTATE_STATION     // Connected to home WiFi
 };
 
 class WiFiManager {
 public:
   WiFiManager();
 
-  // 初始化：嘗試連線已儲存的 WiFi，失敗則進入 AP 模式
+  // Init: try connecting to the saved WiFi, enter AP mode on failure
   void begin();
 
-  // 主迴圈處理（自動重連 / 後備 AP / 訊號採樣 / 非阻塞配網）
+  // Main loop handling (auto-reconnect / fallback AP / signal sampling / non-blocking provisioning)
   void task();
 
-  // 清除已儲存的 WiFi 認證（恢復出廠：設備會重新進入 AP 配網模式）
+  // Clear saved WiFi credentials (factory reset: device re-enters AP provisioning mode)
   void clearCredentials();
 
-  // 取得狀態
+  // Get status
   WifiState getMode() const { return _mode; }
   bool isConnected() const { return WiFi.status() == WL_CONNECTED; }
   String getIP() const;
@@ -34,90 +34,94 @@ public:
   String getHostname() const { return _hostname; }
   int getRSSI() const { return WiFi.RSSI(); }
 
-  // --- 網路品質 / 抗抖動統計（v2.5.0）---
-  uint32_t getLinkEpoch() const { return _linkEpoch; }       // 每次重新連上 +1，用於重建 mDNS / 重開監聽
+  // --- Network quality / anti-jitter stats (v2.5.0) ---
+  uint32_t getLinkEpoch() const { return _linkEpoch; }       // +1 on every reconnect, used to rebuild mDNS / reopen listeners
   uint32_t getDisconnectCount() const { return _disconnectCount; }
   uint32_t getReconnectCount() const { return _reconnectCount; }
-  unsigned long getOfflineMs() const;                        // 已離線多久（在線返回 0）
-  int  getRssiMin() const;                                   // 最近一分鐘最差訊號（0 = 還沒採樣）
-  int  getRssiAvg() const;                                   // 最近一分鐘平均訊號（0 = 還沒採樣）
-  bool isFallbackAp() const { return _fallbackAp; }          // 是否已開啟後備 AP
+  unsigned long getOfflineMs() const;                        // How long offline (returns 0 when online)
+  int  getRssiMin() const;                                   // Worst signal in the last minute (0 = not sampled yet)
+  int  getRssiAvg() const;                                   // Average signal in the last minute (0 = not sampled yet)
+  bool isFallbackAp() const { return _fallbackAp || _manualAp; }  // setup AP open while in station mode
+  String getApSsid() const { return _apSsid; }
+  // Short BOOT press: open the setup AP alongside the station link (closes after WIFI_MANUAL_AP_MS idle)
+  void openApManual();
   unsigned long getRetryIntervalMs() const { return _retryMs; }
 
-  // 扫描：start=true 才会触发新扫描；返回 {"scanning":bool,"seq":n,"list":[...]}。
-  // 轮询请求绝不能隐式重新触发扫描（v2.9.6 的 bug：每次轮询都重启扫描，
-  // 射频一直离开 AP 信道，手机掉线，前端永远"扫描中"）。
+  // Scan: only start=true triggers a new scan; returns {"scanning":bool,"seq":n,"list":[...]}.
+  // Poll requests must never implicitly retrigger a scan (v2.9.6 bug: every poll restarted the scan,
+  // the radio kept leaving the AP channel, the phone dropped, the frontend stayed "Scanning" forever).
   String scanNetworks(bool start);
 
-  // 网页配网：非阻塞。立即返回，task() 里推进；结果看 getConnectState()。
-  // 只有连接成功才写 NVS，输错密码不会冲掉原来能用的配置。
+  // Web provisioning: non-blocking. Returns immediately, progressed in task(); see getConnectState() for the result.
+  // NVS is written only on successful connection; a wrong password won't wipe the previously working config.
   bool requestConnect(const String& ssid, const String& password);
   enum ConnState : uint8_t { CONN_IDLE = 0, CONN_BUSY = 1, CONN_OK = 2, CONN_FAIL = 3 };
   ConnState getConnectState() const { return _connState; }
 
-  // 重啟連線
-  void reconnect();
 
 private:
   WifiState _mode;
   String _ssid;
   String _password;
   String _hostname;
+  String _apSsid;                  // Printer-XXXXXX (from STA MAC)
+  String _apPass;                  // from NVS, default AP_PASSWORD
+  bool   _manualAp = false;        // AP opened by BOOT press
   Preferences _prefs;
 
-  // --- 連線健康度 ---
+  // --- Connection health ---
   bool          _wasConnected;
-  unsigned long _downSinceMs;      // 何時斷的（在線時為 0）
+  unsigned long _downSinceMs;      // When it went down (0 while online)
   unsigned long _lastRetryMs;
-  unsigned long _retryMs;          // 當前退避間隔
-  uint32_t      _failStreak;       // 進入本次離線後已重試幾次
+  unsigned long _retryMs;          // Current backoff interval
+  uint32_t      _failStreak;       // Retries so far since this offline period started
   uint32_t      _linkEpoch;
   uint32_t      _disconnectCount;
   uint32_t      _reconnectCount;
   bool          _fallbackAp;
 
-  // --- 訊號品質採樣 ---
+  // --- Signal quality sampling ---
   int           _rssiHist[WIFI_RSSI_HISTORY];
   uint8_t       _rssiIdx;
   uint8_t       _rssiCount;
   unsigned long _rssiSampleMs;
 
-  // 异步扫描状态
+  // Async scan state
   bool        _scanInProgress;
-  String      _scanResultCache;   // 最近一次扫描的 JSON 数组缓存
-  uint32_t    _scanSeq;           // 每完成一次扫描 +1，前端据此判断"新结果到了"
-  bool        _scanWanted;        // 网页要求扫描，task() 在射频空闲时启动
-  unsigned long _scanTryMs;       // 上次尝试启动扫描的时间（启动失败时限速重试）
-  unsigned long _scanWantedMs;    // 何时提出的扫描请求（超时放弃）
-  bool        _scanErr;           // 最近一次扫描没能启动/失败
+  String      _scanResultCache;   // JSON array cache of the latest scan
+  uint32_t    _scanSeq;           // +1 per completed scan; frontend uses it to detect "new results arrived"
+  bool        _scanWanted;        // Web page requested a scan; task() starts it when the radio is idle
+  unsigned long _scanTryMs;       // Time of last scan start attempt (rate-limits retries when start fails)
+  unsigned long _scanWantedMs;    // When the scan was requested (give up on timeout)
+  bool        _scanErr;           // Latest scan failed to start / failed
 
-  // 非阻塞配网
-  ConnState     _connState;       // 给网页看的结果（后台试连不改它）
-  bool          _connActive;      // 有一次连接尝试正在进行
-  bool          _connQueued;      // 网页请求已排队，等 HTTP 响应发出去再动射频
-  bool          _connBackground;  // 本次是配网 AP 下自动试连已保存的 WiFi（失败不报错）
+  // Non-blocking provisioning
+  ConnState     _connState;       // Result shown to the web page (background attempts don't change it)
+  bool          _connActive;      // A connection attempt is in progress
+  bool          _connQueued;      // Web request queued; wait for the HTTP response to go out before touching the radio
+  bool          _connBackground;  // This is an automatic attempt at the saved WiFi from provisioning AP (failures not reported)
   unsigned long _connStartMs;
   String        _pendSsid;
   String        _pendPass;
-  unsigned long _apOffAtMs;       // 连上后延迟关热点的时刻（0 = 不关）
-  unsigned long _apRetryMs;       // 配网 AP 下上次后台试连时间
+  unsigned long _apOffAtMs;       // Time to turn off the hotspot after connecting (0 = don't)
+  unsigned long _apRetryMs;       // Last background attempt time in provisioning AP mode
 
   bool _apIsUp() const { return (WiFi.getMode() & WIFI_MODE_AP) != 0; }
   bool _apHasClients() { return _apIsUp() && WiFi.softAPgetStationNum() > 0; }
-  void _startConnect(bool background);   // 用 _pendSsid/_pendPass 发起连接
+  void _startConnect(bool background);   // Start connecting with _pendSsid/_pendPass
   void _pollConnect();
   void _scanTask();
 
   bool _loadCredentials();
   void _saveCredentials();
-  bool _connectStation();
   void _startAP();
-  void _applyStationTuning();     // 关掉 modem sleep 等稳定性设置
+  void _openSoftAp();
+  void _applyStationTuning();     // Disable modem sleep and other stability settings
   void _onLinkLost();
   void _onLinkRegained();
   void _startFallbackAp();
   void _sampleRssi();
-  // 异步扫描：触发并缓存结果，供 web handler 读取
+  // Async scan: trigger and cache results for the web handler to read
   bool _startScanAsync();
 };
 

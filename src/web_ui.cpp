@@ -2,6 +2,7 @@
 #include "crashlog.h"
 #include "esp_task_wdt.h"
 #include "features.h"
+#include "status_led.h"
 #include <HTTPUpdate.h>
 #include <NetworkClientSecure.h>
 
@@ -9,39 +10,40 @@
 extern const uint8_t x509_crt_bundle_start[] asm("_binary_x509_crt_bundle_start");
 extern const uint8_t x509_crt_bundle_end[]   asm("_binary_x509_crt_bundle_end");
 
-// 任务句柄与 OTA 总开关（定义在 .ino 里）。
+// Task handles and OTA master switch (defined in the .ino).
 //
-// ⚠️ v2.6.6：写 flash 期间必须把**所有碰 USB 的东西**都停掉。
-// 原因：Update.begin() 会擦除整个 app 分区（1.9MB），Update.write() 逐块写入，
-// 这段时间 flash cache 被禁用 —— 此时任何"从 flash 取指令"的代码执行都会 panic
-// （Cache disabled but cached memory region accessed）。USB 驱动的代码就在 flash 上。
-// 实测症状：固件上传完全部成功 → 设备立刻重启 → 分区写了一半 →
-// bootloader 回退到旧分区 → **版本号纹丝不动**，OTA 永远失败。
+// ⚠️ v2.6.6: while writing flash, **everything that touches USB** must be stopped.
+// Reason: Update.begin() erases the whole app partition (1.9MB) and Update.write() writes chunk by chunk;
+// during that time the flash cache is disabled - any code that "fetches instructions from flash" will panic
+// (Cache disabled but cached memory region accessed). The USB driver code lives in flash.
+// Observed symptom: firmware upload fully succeeds -> device reboots immediately -> partition half-written ->
+// bootloader rolls back to the old partition -> **version number doesn't budge**, OTA fails forever.
 //
-// 三件事缺一不可：
-//   ① g_otaBusy = true  → 打印任务暂停业务并**取消 WDT 订阅**（它订阅了 WDT，
-//      挂起它就没人喂狗，超过 60 秒照样 WDT panic —— 所以不能挂起它）
-//   ② 挂起 usbTaskHandle → 我们的 USB Host 任务不碰 USB 控制器
-//   ③ 断开打印机设备 → 让 IDF 内部的 usbHostTask 也无事可做
+// All three are required:
+//   ① g_otaBusy = true  -> print task pauses work and **unsubscribes from the WDT** (it is subscribed to the WDT;
+//      suspending it means nobody feeds it, and after 60 seconds it WDT-panics anyway - so it can't be suspended)
+//   ② Suspend usbTaskHandle -> our USB Host task doesn't touch the USB controller
+//   ③ Disconnect the printer device -> so IDF's internal usbHostTask has nothing to do either
 extern TaskHandle_t usbTaskHandle;
 extern volatile bool g_otaBusy;
-// 全局 UsbPrinter 对象（定义在 .ino 里）
+// Global UsbPrinter object (defined in the .ino)
 extern UsbPrinter usbPrinter;
 static bool s_usbTaskSuspended = false;
 
 static void otaSuspendPrintTask() {
-  // ① 通知打印任务：暂停业务 + 取消 WDT 订阅（不要挂起它！）
+  // ① Notify the print task: pause work + unsubscribe from the WDT (don't suspend it!)
   g_otaBusy = true;
+  if (g_feat.led) ledSet(LED_WHITE);   // HTTPS OTA blocks loop(), so ledTick can't do it
 
-  // ② 挂起 USB Host 任务（它没订阅 WDT，挂起是安全的）→ 我们的 USB 任务不碰 USB 控制器。
+  // ② Suspend the USB Host task (it isn't subscribed to the WDT, so suspending is safe) -> our USB task doesn't touch the USB controller.
   //
-  // ⚠️ v2.6.8：**不再断开打印机设备**。
-  //    v2.6.6/2.6.7 为了让 IDF 内部 usbHostTask 也闲下来，会先断开打印机 ——
-  //    副作用是**设备重启后打印机不再自动重新枚举**（实测 1390 升级后
-  //    usb.attached=false，得靠人拔插 USB 线）。
-  //    实测证明：只要打印机状态正常（不卡在半截作业上），写 flash 期间
-  //    挂起我们自己的 USB 任务就够了，OTA 本来就是概率性成功（HP 撞了 4 次才成，
-  //    1390 两次都成）—— 不需要靠断开来提高成功率。
+  // ⚠️ v2.6.8: **no longer disconnects the printer device**.
+  //    v2.6.6/2.6.7 disconnected the printer first so IDF's internal usbHostTask would also go idle -
+  //    the side effect was **the printer no longer re-enumerated automatically after reboot** (observed: after upgrading the 1390
+  //    usb.attached=false, requiring someone to replug the USB cable).
+  //    Testing showed: as long as the printer state is normal (not stuck on a half job), during flash writes
+  //    suspending our own USB task is enough; OTA success is probabilistic anyway (HP took 4 tries,
+  //    1390 succeeded both times) - disconnecting isn't needed to raise the success rate.
   if (usbTaskHandle != NULL && usbTaskHandle != xTaskGetCurrentTaskHandle()) {
     vTaskSuspend(usbTaskHandle);
     s_usbTaskSuspended = true;
@@ -67,7 +69,7 @@ String WebUI::_jsonEscape(const String& s) {
     else if (c == '\n') o += "\\n";
     else if (c == '\r') o += "\\r";
     else if (c == '\t') o += "\\t";
-    else if ((uint8_t)c < 0x20) { /* 忽略控制字符 */ }
+    else if ((uint8_t)c < 0x20) { /* ignore control characters */ }
     else o += c;
   }
   return o;
@@ -78,12 +80,12 @@ WebUI::WebUI(WiFiManager& wifi, UsbPrinter& printer, PrintServer& printSvr)
     _otaRejected(false) {}
 
 // ===============================================================
-//  鉴权
+//  Authentication
 // ===============================================================
 String WebUI::_reqToken() {
   if (_server.hasHeader("Cookie")) {
     String c = "; " + _server.header("Cookie");
-    // 前面带分隔符匹配，避免把 XPSID= 之类的别家 cookie 当成我们的
+    // Match with a leading separator, so other cookies like XPSID= aren't mistaken for ours
     int i = c.indexOf("; " AUTH_SESSION_COOKIE "=");
     if (i < 0) i = c.indexOf(";" AUTH_SESSION_COOKIE "=") - 1;
     if (i >= 0) {
@@ -98,11 +100,11 @@ String WebUI::_reqToken() {
     String a = _server.header("Authorization");
     if (a.startsWith("Bearer ")) return a.substring(7);
   }
-  // ⚠️ v2.6.7 兜底：WebServer 会把请求里的 cookie 自动解析进 arg() 集合，
-  // 这条路**不受 collectHeaders 限制**。在 multipart upload 回调里，
-  // hasHeader("Cookie") 偶尔取不到值（实测：带 Cookie 头上传固件会被判成
-  // "未登录"），但 arg("PSID") 一直都在 —— 浏览器发起的 OTA 正是靠 Cookie 鉴权，
-  // 走不通就等于网页上的固件上传按钮完全不能用。
+  // ⚠️ v2.6.7 fallback: WebServer automatically parses request cookies into the arg() collection,
+  // and this path is **not limited by collectHeaders**. In the multipart upload callback,
+  // hasHeader("Cookie") occasionally returns nothing (observed: uploading firmware with a Cookie header was judged
+  // "not logged in"), but arg("PSID") is always there - browser-initiated OTA relies on Cookie auth,
+  // so if this fails the firmware upload button on the web page is completely unusable.
   if (_server.hasArg(AUTH_SESSION_COOKIE)) {
     String t = _server.arg(AUTH_SESSION_COOKIE);
     t.trim();
@@ -111,27 +113,36 @@ String WebUI::_reqToken() {
   return String();
 }
 
-// 简易 CSRF 防护：跨站请求一定带 Origin，这里要求它和 Host 一致。
-// v2.9.7：再加 Host 白名单挡 DNS 重绑定——重绑定时 Origin 和 Host 都是
-// attacker.com，只比较两者会放行；配合出厂 admin/admin 可整机接管。
+// Simple CSRF protection: cross-site requests always carry Origin; here it must match Host.
+// v2.9.7: also add a Host whitelist against DNS rebinding - under rebinding both Origin and Host are
+// attacker.com, so comparing only the two lets it through; combined with factory admin/admin the whole device could be taken over.
 bool WebUI::_hostOk() {
   String h = _server.hostHeader();
-  if (!h.length()) return true;                      // HTTP/1.0 无 Host：只可能是直连
+  if (!h.length()) return true;                      // HTTP/1.0 without Host: can only be a direct connection
   int c = h.indexOf(':');
   if (c >= 0) h = h.substring(0, c);
   if (h == WiFi.localIP().toString() || h == WiFi.softAPIP().toString()) return true;
-  if (h.equalsIgnoreCase(MDNS_HOSTNAME ".local") || h.equalsIgnoreCase(MDNS_HOSTNAME)) return true;
   String hn = _wifi.getHostname();
   if (hn.length() && (h.equalsIgnoreCase(hn) || h.equalsIgnoreCase(hn + ".local"))) return true;
   return false;
 }
 
+bool WebUI::_captiveRedirect() {
+  if (!(WiFi.getMode() & WIFI_MODE_AP)) return false;
+  if (_server.client().localIP() != WiFi.softAPIP()) return false;   // only clients of our AP
+  if (_hostOk()) return false;
+  _server.sendHeader("Location", "http://" + WiFi.softAPIP().toString() + "/", true);
+  _server.sendHeader("Cache-Control", "no-cache, no-store, must-revalidate");
+  _server.send(302, "text/plain", "");
+  return true;
+}
+
 bool WebUI::_sameOrigin() {
   if (!_hostOk()) return false;
   if (!_server.hasHeader("Origin")) return true;
-  // Host 用专门的接口读，不依赖 collectHeaders 里是否登记了该名字
+  // Read Host via the dedicated API, not relying on whether the name was registered in collectHeaders
   String host = _server.hostHeader();
-  if (!host.length())                return true;   // 老式请求没有 Host：不放行反而不合理
+  if (!host.length())                return true;   // Old-style request without Host: rejecting it would be unreasonable
   String rest = _server.header("Origin");
   int sl = rest.indexOf("//");
   if (sl >= 0) rest = rest.substring(sl + 2);
@@ -154,8 +165,8 @@ bool WebUI::_requireAuth(bool allowDefaultPass) {
     _server.send(401, "application/json; charset=utf-8", "{\"error\":\"unauthorized\"}");
     return false;
   }
-  // 出厂默认密码还挂着：除了"配 WiFi"和"改密码"之外一律拒绝，
-  // 逼着用户先把默认口令换掉再上线。
+  // Factory default password still in place: reject everything except "configure WiFi" and "change password",
+  // forcing the user to replace the default password before going live.
   if (!allowDefaultPass && !_auth.hasCustomPassword()) {
     _server.send(403, "application/json; charset=utf-8",
                  "{\"error\":\"default-password\",\"needChange\":true}");
@@ -169,10 +180,10 @@ bool WebUI::_requireAuth(bool allowDefaultPass) {
 void WebUI::begin() {
   _auth.begin();
 
-  // 关键：WebServer 默认只收集 Authorization / ETag 两个请求头，
-  // 其余一律 _collectHeader 里被 "header skipped" 丢掉。
-  // 不在这里登记 Cookie / Origin，hasHeader("Cookie") 永远为假 →
-  // 登录成功但之后每个请求都 401。
+  // Key point: WebServer by default only collects the Authorization / ETag request headers,
+  // all others are dropped in _collectHeader as "header skipped".
+  // Without registering Cookie / Origin here, hasHeader("Cookie") is always false ->
+  // login succeeds but every later request gets 401.
   static const char* kCollect[] = {"Cookie", "Origin"};
   _server.collectHeaders(kCollect, 2);
 
@@ -202,27 +213,37 @@ void WebUI::begin() {
 }
 
 void WebUI::task() {
+  // Captive portal DNS follows the AP state, so every AP path (setup, fallback, BOOT) gets it.
+  bool ap = WiFi.getMode() & WIFI_MODE_AP;
+  if (ap && !_dnsOn) {
+    _dnsOn = _dns.start(53, "*", WiFi.softAPIP());
+    if (_dnsOn) Serial.printf("[Web] Captive portal DNS on %s\n", WiFi.softAPIP().toString().c_str());
+  } else if (!ap && _dnsOn) {
+    _dns.stop();
+    _dnsOn = false;
+    Serial.println("[Web] Captive portal DNS off");
+  }
   _server.handleClient();
   _auth.task();
 }
 
-// 读取 RTC 崩溃日志（reset 不清零，断电才清），用于无串口时定位崩溃点
+// Read the RTC crash log (not cleared on reset, only on power loss), to locate crashes without a serial port
 void WebUI::_handleDebug() {
   if (!_requireAuth()) return;
   String j = "{";
   j += "\"bootCount\":" + String(g_crash.bootCount) + ",";
   j += "\"rebootReason\":" + String(g_crash.rebootReason) + ",";
   j += "\"stageSeq\":" + String(g_crash.stageSeq) + ",";
-  // ⚠️ 这些 stage 字符串必须走 _jsonEscape —— 它们来自 RTC（结构体布局变更后
-  //    可能残留旧数据），里面可能有控制字符。直接塞进 JSON 会让整个响应
-  //    变成**非法 JSON**，所有排障脚本都解析失败（v2.7.3 踩过）。
+  // ⚠️ These stage strings must go through _jsonEscape - they come from RTC (after a struct layout change
+  //    stale data may remain) and may contain control characters. Putting them straight into JSON makes the whole response
+  //    **invalid JSON**, and every troubleshooting script fails to parse it (hit in v2.7.3).
   j += "\"stage\":\"" + _jsonEscape(String(g_crash.stageStr)) + "\",";
   j += "\"stageLine\":" + String(g_crash.stageLine) + ",";
   j += "\"lastCrashStage\":\"" + _jsonEscape(String(g_crash.lastCrashStage)) + "\",";
   j += "\"lastCrashLine\":" + String(g_crash.lastCrashLine) + ",";
-  // bootStage：本次启动走到哪一步（只由 markBootStage 写，热路径不碰）。
-  // 固件启动到一半崩溃 + bootloader 回退后，lastCrashStage 就是上一轮的 bootStage，
-  // 直接指向崩溃点。
+  // bootStage: which step this boot reached (written only by markBootStage, hot path doesn't touch it).
+  // After a mid-boot firmware crash + bootloader rollback, lastCrashStage is the previous round's bootStage,
+  // pointing directly at the crash point.
   j += "\"bootStage\":\"" + _jsonEscape(String(g_crash.bootStage)) + "\",";
   j += "\"bootStageLine\":" + String(g_crash.bootStageLine) + ",";
   j += "\"ippDiag\":\"" + _jsonEscape(String(g_crash.ippDiag)) + "\",";
@@ -238,6 +259,7 @@ void WebUI::_handleDebug() {
 
 // ---------------------------------------------------------------
 void WebUI::_handleRoot() {
+  if (_captiveRedirect()) return;
   _sendPage();
 }
 
@@ -257,7 +279,7 @@ void WebUI::_handleAuthState() {
   _server.send(200, "application/json; charset=utf-8", j);
 }
 
-// 会话 Cookie：HttpOnly 挡 JS 读取，SameSite=Strict 挡跨站自动带上
+// Session cookie: HttpOnly blocks JS reads, SameSite=Strict blocks automatic cross-site sending
 static String psCookie(const String& tok, bool drop = false) {
   return String(AUTH_SESSION_COOKIE) + "=" + tok +
          "; Path=/; HttpOnly; SameSite=Strict; Max-Age=" +
@@ -267,8 +289,8 @@ static String psCookie(const String& tok, bool drop = false) {
 void WebUI::_handleLogin() {
   if (!_sameOrigin()) { _server.send(403, "application/json", "{\"success\":false,\"error\":\"cross-origin\"}"); return; }
 
-  // 已经拿着有效会话的浏览器重复登录（刷新页面、多标签打开）——直接续期，不新占槽位。
-  // 否则每次刷新都烧掉一个会话槽，很快就满了。
+  // A browser that already holds a valid session logs in again (page refresh, multiple tabs) - just renew it, don't take a new slot.
+  // Otherwise every refresh burns a session slot and they fill up quickly.
   String cur = _reqToken();
   if (cur.length() && _auth.validate(cur)) {
     _server.sendHeader("Set-Cookie", psCookie(cur));
@@ -318,7 +340,7 @@ void WebUI::_handleChangePass() {
                  "{\"success\":false,\"error\":\"" + _jsonEscape(err) + "\"}");
     return;
   }
-  // 改密会踢掉所有会话，这里顺手给当前浏览器签一个新的，用户不用重新登录
+  // Changing the password kicks all sessions, so issue a new one for the current browser here; the user needn't log in again
   String tok2, err2;
   if (_auth.login(_auth.getUser(), np, tok2, err2)) {
     _server.sendHeader("Set-Cookie", psCookie(tok2));
@@ -327,22 +349,23 @@ void WebUI::_handleChangePass() {
 }
 
 void WebUI::_handleFactoryReset() {
-  // 恢复出厂允许在"还没改默认密码"时也执行（本身就是兜底手段）
+  // Factory reset is allowed even "before the default password is changed" (it is itself the fallback)
   if (!_requireAuth(true)) return;
   _server.send(200, "application/json", "{\"success\":true}");
   delay(300);
   _wifi.clearCredentials();
   _auth.clearPassword();
   featuresSave(Features());     // all features back on
-  serverNameSave(MDNS_HOSTNAME);
+  serverNameSave("");
+  apPassSave("");
   Serial.println("[SYS] Factory reset, restarting");
   ESP.restart();
 }
 
 void WebUI::_handleStatus() {
-  if (!_requireAuth(true)) return;    // 只读数据，登录即可看
+  if (!_requireAuth(true)) return;    // Read-only data, being logged in is enough
   const UsbInfo&     ui = _printer.getUsbInfo();
-  // 拷一份再用：USB 任务可能同时在重写这些 String。拿不到锁就沿用上一次的副本。
+  // Copy before use: the USB task may be rewriting these Strings concurrently. If the lock can't be taken, reuse the previous copy.
   static PrinterInfo pi;
   _printer.getPrinterInfoCopy(pi, 50);
   PrintJob job = _printSvr.getCurrentJob();
@@ -353,7 +376,7 @@ void WebUI::_handleStatus() {
   j += "\"ssid\":\"" + _jsonEscape(_wifi.getSSID()) + "\",";
   j += "\"ip\":\"" + _wifi.getIP() + "\",";
   j += "\"rssi\":" + String(_wifi.getRSSI()) + ",";
-  // v2.5.0：链路质量（排"网络抖动"用）
+  // v2.5.0: link quality (for diagnosing "network jitter")
   j += "\"rssiMin\":" + String(_wifi.getRssiMin()) + ",";
   j += "\"rssiAvg\":" + String(_wifi.getRssiAvg()) + ",";
   j += "\"offlineMs\":" + String(_wifi.getOfflineMs()) + ",";
@@ -361,6 +384,10 @@ void WebUI::_handleStatus() {
   j += "\"reconnects\":" + String(_wifi.getReconnectCount()) + ",";
   j += "\"retryMs\":" + String(_wifi.getRetryIntervalMs()) + ",";
   j += "\"fallbackAp\":" + String(_wifi.isFallbackAp() ? "true" : "false") + ",";
+  j += "\"apSsid\":\"" + _jsonEscape(_wifi.getApSsid()) + "\",";
+  j += "\"apIp\":\"" + String((WiFi.getMode() & WIFI_MODE_AP) ? WiFi.softAPIP().toString() : "") + "\",";
+  j += "\"staIp\":\"" + String(_wifi.isConnected() ? WiFi.localIP().toString() : "") + "\",";
+  j += "\"host\":\"" + _jsonEscape(_wifi.getHostname()) + "\",";
   j += "\"mode\":\"" + String(_wifi.getMode() == WSTATE_STATION ? "station" : "ap") + "\"},";
 
   j += "\"printer\":{";
@@ -382,14 +409,14 @@ void WebUI::_handleStatus() {
   j += "\"paperOut\":" + String(_printer.isPaperOut() ? "true" : "false") + ",";
   j += "\"offline\":" + String(_printer.portStatusValid() && !_printer.isSelected() ? "true" : "false") + ",";
   j += "\"error\":" + String(_printer.hasError() ? "true" : "false") + ",";
-  // 连续无响应时进入快速失败保护（此时网页仍然可用），原因直接告诉用户
+  // Enter fast-fail protection after consecutive non-responses (web page stays usable); tell the user the reason directly
   j += "\"stalled\":" + String(_printer.isStalled() ? "true" : "false") + ",";
   j += "\"bidir\":" + String(_printer.isBidirActive() ? "true" : "false") + ",";
-  // 回读通道是否处于"暂停、等重试"状态（v2.6.4 起会定时重试）
+  // Whether the readback channel is "paused, waiting to retry" (retried periodically since v2.6.4)
   j += "\"bidirStalled\":" + String(_printer.isBidirStalled() ? "true" : "false") + ",";
-  // 纯透传模式：固件一个字都不往打印机嘴里塞（Epson 1390 等自带收尾协议的机型）
+  // Pure passthrough mode: the firmware doesn't feed the printer a single byte (Epson 1390 and other models with their own closing protocol)
   j += "\"passthrough\":" + String(_printer.passthrough() ? "true" : "false") + ",";
-  // 主机型不认纯文本测试页（发过去会把它卡死），网页据此隐藏按钮
+  // Host-based models don't accept a plain-text test page (sending one hangs them); the web page hides the button accordingly
   j += "\"stallReason\":\"" + _jsonEscape(_printer.getStallReason()) + "\",";
   j += "\"testPageOk\":" + String(_printer.textTestPageSupported() ? "true" : "false") + "},";
 
@@ -407,7 +434,7 @@ void WebUI::_handleStatus() {
   j += "\"epIn\":\"" + hex2(ui.epIn) + "\",";
   j += "\"epOutMps\":" + String(ui.epOutMps) + ",";
   j += "\"epInMps\":" + String(ui.epInMps) + ",";
-  // 提示这台机器是标准打印机类还是厂商私有/描述不标准的 IPP 设备
+  // Indicates whether this machine is a standard printer class or a vendor-specific/nonstandard-descriptor IPP device
   j += "\"ipp\":" + String(_printer.isIppDevice() ? "true" : "false") + ",";
   j += "\"ippIfaces\":" + String(ui.ippIfaces) + ",";
   j += "\"enumCount\":" + String(ui.enumCount) + ",";
@@ -418,14 +445,14 @@ void WebUI::_handleStatus() {
   j += "\"active\":" + String(job.active ? "true" : "false") + ",";
   j += "\"bytesReceived\":" + String(job.bytesReceived) + ",";
   j += "\"bytesSent\":" + String(job.bytesSent) + ",";
-  // 打印机经 Bulk IN 回吐、已写回客户端的字节数（>0 说明双向通道通了）
+  // Bytes returned by the printer via Bulk IN and written back to the client (>0 means the bidirectional channel works)
   j += "\"bytesReturned\":" + String(job.bytesReturned) + ",";
   j += "\"client\":\"" + String(job.clientIP) + "\",";
-  // 上一份作业最后 24 字节（十六进制）。用来判断驱动有没有自己收尾：
-  // UEL "1B 25 2D 31 32 33 34 35 58" / "%%EOF" / "@PJL EOJ" / 以 "0C" 结尾
-  // = 已自收尾，固件不该再补 FF。
+  // Last 24 bytes (hex) of the previous job. Used to tell whether the driver closed the job itself:
+  // UEL "1B 25 2D 31 32 33 34 35 58" / "%%EOF" / "@PJL EOJ" / ending with "0C"
+  // = self-closed, the firmware should not append FF.
   j += "\"tailHex\":\"" + _jsonEscape(_printSvr.getJobTailHex()) + "\",";
-  // 作业开头 24 字节：%PDF=PCLm、@PJL=PJL 系、%!PS=PostScript、1B 40=ESC/P，一眼看出语言
+  // First 24 bytes of the job: %PDF=PCLm, @PJL=PJL family, %!PS=PostScript, 1B 40=ESC/P; language visible at a glance
   j += "\"headHex\":\"" + _jsonEscape(_printSvr.getJobHeadHex()) + "\",";
   j += "\"elapsed\":" + String(job.active ? (millis() - job.startTime) : 0) + "},";
 
@@ -436,9 +463,9 @@ void WebUI::_handleStatus() {
   j += "\"txErrors\":" + String(_printer.getTxErrors()) + ",";
   j += "\"recover\":" + String(_printer.getRecoverCount()) + ",";
   j += "\"recoverOk\":" + String(_printer.getRecoverOk()) + ",";
-  // 累计从 Bulk IN 读回的字节数（打印机侧 -> 板子，含无客户端时被丢弃的）
+  // Cumulative bytes read back from Bulk IN (printer side -> board, including those dropped when no client)
   j += "\"rxBytes\":" + String(_printer.getRxBytes()) + ",";
-  // 因为已有作业在跑而被拒的连接数（Windows 后台重试时会看到它涨）
+  // Connections rejected because a job was already running (rises when the Windows spooler retries)
   j += "\"rejected\":" + String(_printSvr.getRejectedCount()) + ",";
   j += "\"lastJob\":\"" + _jsonEscape(_printSvr.getLastJob()) + "\",";
   j += "\"uptime\":" + String(millis() / 1000) + ",";
@@ -453,7 +480,8 @@ void WebUI::_handleStatus() {
   j += "\"ota\":" + String(g_feat.ota ? "true" : "false") + ",";
   j += "\"ipp\":" + String(g_feat.ipp ? "true" : "false") + ",";
   j += "\"usbip\":" + String(g_feat.usbip ? "true" : "false") + ",";
-  j += "\"history\":" + String(g_feat.history ? "true" : "false") + "},";
+  j += "\"history\":" + String(g_feat.history ? "true" : "false") + ",";
+  j += "\"led\":" + String(g_feat.led ? "true" : "false") + "},";
 
   // newest first: [endUptimeS, client, proto, bytes, durationMs, ok]
   j += "\"history\":[";
@@ -481,7 +509,7 @@ void WebUI::_handleStatus() {
 }
 
 void WebUI::_handleWifiScan() {
-  // 配网场景（出厂默认密码）也必须能扫描，否则新设备根本配不了网
+  // Provisioning (factory default password) must also be able to scan, otherwise a new device can't be provisioned at all
   if (!_requireAuth(true)) return;
   if (!_wifiWebAllowed()) return;
   bool start = _server.hasArg("start") && _server.arg("start") == "1";
@@ -489,7 +517,7 @@ void WebUI::_handleWifiScan() {
 }
 
 void WebUI::_handleWifiConnect() {
-  // 配网是最基础的功能，出厂默认密码状态下也允许（否则新设备根本连不上网）
+  // Provisioning is the most basic function, allowed even with the factory default password (otherwise a new device can never get online)
   if (!_requireAuth(true)) return;
   if (!_wifiWebAllowed()) return;
   String ssid = _server.arg("ssid");
@@ -500,7 +528,7 @@ void WebUI::_handleWifiConnect() {
                  "{\"success\":false,\"error\":\"SSID must be 1-32 bytes; password empty or 8-63 bytes\"}");
     return;
   }
-  // 非阻塞：先回响应，task() 里再动射频；热点全程不关，结果走 /api/wifi/connect-state
+  // Non-blocking: respond first, task() touches the radio later; hotspot stays on throughout, result via /api/wifi/connect-state
   if (!_wifi.requestConnect(ssid, pass)) {
     _server.send(409, "application/json; charset=utf-8",
                  "{\"success\":false,\"error\":\"Already connecting, please wait\"}");
@@ -526,8 +554,8 @@ void WebUI::_handleRestart() {
 
 void WebUI::_handlePrinterReset() {
   if (!_requireAuth()) return;
-  // 软复位要走控制传输，打印机不应答时能阻塞几十秒 —— 交给打印任务去做，
-  // 网页立刻返回，前端轮询 ops.usbReset 看结果。
+  // Soft reset uses a control transfer and can block for tens of seconds when the printer doesn't answer - hand it to the print task,
+  // the web page returns immediately and the frontend polls ops.usbReset for the result.
   _printSvr.requestPrinterReset();
   _server.send(200, "application/json; charset=utf-8", "{\"success\":true,\"pending\":true}");
 }
@@ -539,6 +567,7 @@ void WebUI::_handleTestPage() {
 }
 
 void WebUI::_handleNotFound() {
+  if (_captiveRedirect()) return;   // OS connectivity probes (generate_204, hotspot-detect.html, connecttest.txt...)
   _server.send(404, "text/plain", "Not Found");
 }
 
@@ -553,7 +582,7 @@ bool WebUI::_wifiWebAllowed() {
   return false;
 }
 
-// POST name=<server name>&mdns=1&wifiweb=1&ota=1&ipp=1&usbip=1&history=1 -> save to NVS + reboot
+// POST name=<server name>&mdns=1&wifiweb=1&ota=1&ipp=1&usbip=1&history=1&led=1 -> save to NVS + reboot
 void WebUI::_handleSettings() {
   if (!_requireAuth()) return;
   String name = _server.arg("name");
@@ -563,6 +592,11 @@ void WebUI::_handleSettings() {
     sendFail(_server, 400, "Server name: 1-63 chars, a-z 0-9 and '-', not starting or ending with '-'");
     return;
   }
+  String apPass = _server.arg("appass");   // empty = keep current
+  if (apPass.length() && (apPass.length() < 8 || apPass.length() > 63)) {
+    sendFail(_server, 400, "AP password must be 8-63 characters");
+    return;
+  }
   Features f;
   f.mdns    = _server.arg("mdns") == "1";
   f.wifiweb = _server.arg("wifiweb") == "1";
@@ -570,8 +604,10 @@ void WebUI::_handleSettings() {
   f.ipp     = _server.arg("ipp") == "1";
   f.usbip   = _server.arg("usbip") == "1";
   f.history = _server.arg("history") == "1";
+  f.led     = _server.arg("led") == "1";
   featuresSave(f);
   serverNameSave(name);
+  if (apPass.length()) apPassSave(apPass);
   Serial.printf("[Web] Settings saved (name=%s), restarting\n", name.c_str());
   _server.send(200, "application/json", "{\"success\":true}");
   delay(400);
@@ -617,7 +653,7 @@ void WebUI::_handleOtaUrl() {
 }
 
 // ---------------------------------------------------------------
-//  静态页面（放 flash，不像以前那样每次请求都在堆上拼一个 30KB 的 String）
+//  Static page (kept in flash, instead of building a 30KB String on the heap for every request as before)
 // ---------------------------------------------------------------
 static const char PAGE_HTML[] PROGMEM = R"rawliteral(
 <!DOCTYPE html>
@@ -626,7 +662,7 @@ static const char PAGE_HTML[] PROGMEM = R"rawliteral(
 <meta charset="UTF-8">
 <meta name="viewport" content="width=device-width,initial-scale=1,viewport-fit=cover">
 <meta name="theme-color" content="#0b1220">
-<title>Wi-Fi Print Server</title>
+<title>USB Network Printer Server</title>
 <style>
 :root{
   --bg:#0b1220;--card:#141c2e;--card2:#1b2537;--line:#26314a;--tx:#e6ecf7;--tx2:#93a2bd;--tx3:#68788f;
@@ -638,10 +674,11 @@ body{font-family:-apple-system,BlinkMacSystemFont,"Segoe UI","PingFang SC","Micr
   background:var(--bg);color:var(--tx);min-height:100vh;-webkit-font-smoothing:antialiased;line-height:1.5}
 .wrap{max-width:1080px;margin:0 auto;padding:10px 14px 48px}
 header.top{display:flex;align-items:center;justify-content:space-between;gap:12px;padding:14px 2px 12px}
-.brand{display:flex;align-items:center;gap:11px;min-width:0}
+.brand{display:flex;align-items:center;gap:11px;flex:1;min-width:0}
+.brand>div{min-width:0}
 .ico{width:38px;height:38px;border-radius:10px;background:linear-gradient(135deg,var(--acc),#7c3aed);
   display:flex;align-items:center;justify-content:center;font-size:19px;flex:none}
-.brand .t{font-size:1.02rem;font-weight:650;letter-spacing:.3px;white-space:nowrap}
+.brand .t{font-size:1.02rem;font-weight:650;letter-spacing:.3px;white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
 .brand .s{font-size:.74rem;color:var(--tx3);margin-top:1px;overflow:hidden;text-overflow:ellipsis}
 .chip{font-size:.72rem;color:var(--tx2);background:var(--card2);border:1px solid var(--line);
   padding:4px 10px;border-radius:999px;white-space:nowrap}
@@ -651,13 +688,13 @@ nav.tabs{display:flex;gap:4px;overflow-x:auto;padding:6px 0 10px;border-bottom:1
 .tab:hover{color:var(--tx2);background:var(--card)}
 .tab.active{color:#fff;background:var(--acc)}
 .panel{display:none}.panel.on{display:block}
-.grid{display:grid;grid-template-columns:repeat(auto-fit,minmax(320px,1fr));gap:13px}
+.grid{display:grid;grid-template-columns:repeat(auto-fit,minmax(min(320px,100%),1fr));gap:13px}
 .card{background:var(--card);border:1px solid var(--line);border-radius:13px;padding:15px 17px}
 .card h2{font-size:.74rem;text-transform:uppercase;letter-spacing:.08em;color:var(--tx3);margin-bottom:11px;font-weight:700}
 .row{display:flex;justify-content:space-between;align-items:center;gap:12px;padding:7px 0;border-bottom:1px solid var(--line)}
 .row:last-child{border-bottom:none}
 .k{color:var(--tx2);font-size:.83rem;white-space:nowrap}
-.v{font-weight:550;font-size:.83rem;text-align:right;word-break:break-all}
+.v{font-weight:550;font-size:.83rem;text-align:right;word-break:break-all;min-width:0}
 .badge{display:inline-block;padding:2px 10px;border-radius:999px;font-size:.73rem;font-weight:650}
 .b-green{background:var(--okb);color:var(--ok)}.b-red{background:var(--errb);color:var(--err)}
 .b-yellow{background:var(--warnb);color:var(--warn)}.b-gray{background:var(--card2);color:var(--tx2)}
@@ -688,7 +725,7 @@ input::placeholder{color:#54637a}
 ol{margin:0;padding-left:19px;color:var(--tx2);font-size:.8rem;line-height:1.85}
 ol b{color:var(--tx)}
 .two{display:grid;grid-template-columns:1fr 1fr;gap:18px}
-@media(max-width:640px){.two{grid-template-columns:1fr}.brand .t{font-size:.95rem}}
+@media(max-width:640px){.two{grid-template-columns:1fr}.brand .t{font-size:.95rem;white-space:normal}header.top{flex-wrap:wrap}}
 .pulse{animation:pu 1.4s infinite}@keyframes pu{0%,100%{opacity:1}50%{opacity:.42}}
 .mask{position:fixed;inset:0;background:rgba(6,10,20,.86);backdrop-filter:blur(4px);
   display:flex;align-items:center;justify-content:center;padding:20px;z-index:50}
@@ -702,7 +739,7 @@ ol b{color:var(--tx)}
 @keyframes fade{0%{opacity:0;transform:translateY(8px)}12%{opacity:1;transform:none}
   82%{opacity:1}100%{opacity:0;transform:translateY(6px)}}
 .foot{text-align:center;color:#3c4a63;font-size:.72rem;margin-top:22px}
-code{background:#0f1729;padding:1px 5px;border-radius:4px;font-size:.78rem;color:#93c5fd}
+code{background:#0f1729;padding:1px 5px;border-radius:4px;font-size:.78rem;color:#93c5fd;word-break:break-all}
 table.h{width:100%;border-collapse:collapse;font-size:.78rem}
 table.h th{color:var(--tx3);font-weight:600;text-align:left;padding:5px 4px;border-bottom:1px solid var(--line)}
 table.h td{padding:5px 4px;border-bottom:1px solid var(--line);color:var(--tx2);white-space:nowrap}
@@ -716,7 +753,7 @@ label.sw input{width:16px;height:16px;accent-color:var(--acc)}
     <div class="brand">
       <div class="ico">&#x1F5A8;</div>
       <div>
-        <div class="t" id="topName">Wi-Fi Print Server</div>
+        <div class="t" id="topName">USB Network Printer Server</div>
         <div class="s" id="topSub">Loading status…</div>
       </div>
     </div>
@@ -741,7 +778,7 @@ label.sw input{width:16px;height:16px;accent-color:var(--acc)}
     <button class="tab" id="tab-pr" onclick="tab('pr')">Printer</button>
     <button class="tab" id="tab-net" onclick="tab('net')">Network</button>
     <button class="tab" id="tab-sys" onclick="tab('sys')">System</button>
-    <button class="tab" id="tab-gd" onclick="tab('gd')">Add printer</button>
+    <button class="tab" id="tab-gd" onclick="tab('gd')">Help</button>
   </nav>
 
   <!-- ========== Overview ========== -->
@@ -787,8 +824,8 @@ label.sw input{width:16px;height:16px;accent-color:var(--acc)}
 
       <div class="card" id="hist-card">
         <h2>Job history (last 20, cleared on reboot)</h2>
-        <table class="h"><thead><tr><th>Ended</th><th>Client</th><th>Proto</th><th>Size</th><th>Time</th><th>Result</th></tr></thead>
-        <tbody id="hist-body"><tr><td colspan="6">No jobs yet</td></tr></tbody></table>
+        <div style="overflow-x:auto"><table class="h"><thead><tr><th>Ended</th><th>Client</th><th>Proto</th><th>Size</th><th>Time</th><th>Result</th></tr></thead>
+        <tbody id="hist-body"><tr><td colspan="6">No jobs yet</td></tr></tbody></table></div>
       </div>
     </div>
   </div>
@@ -847,7 +884,7 @@ label.sw input{width:16px;height:16px;accent-color:var(--acc)}
         <div class="row"><span class="k">Offline for</span><span class="v" id="w-offline">—</span></div>
         <div class="row"><span class="k">Disconnects / reconnects</span><span class="v" id="w-cnt">—</span></div>
         <div class="row"><span class="k">Retry interval</span><span class="v" id="w-retry">—</span></div>
-        <div class="row"><span class="k">Fallback setup AP</span><span id="w-fb" class="badge b-gray">Off</span></div>
+        <div class="row"><span class="k">Setup AP (<span class="apssid">—</span>)</span><span id="w-fb" class="badge b-gray">Off</span></div>
         <div class="hint">A signal below <b>-75 dBm</b> for long periods: move closer to the router or add a repeater.
           <b>-60 dBm</b> or better is healthy.</div>
       </div>
@@ -861,13 +898,13 @@ label.sw input{width:16px;height:16px;accent-color:var(--acc)}
           <button class="btn btn-primary btn-sm" onclick="connectWifi()">Connect</button>
         </div>
         <div class="hint">2.4 GHz only. The device gets a new IP after connecting.
-          If the Wi-Fi password or SSID changes later, the device opens a
-          <b>PrintServer-Setup</b> hotspot after 3 minutes offline so you can set it again.</div>
+          The setup hotspot <b class="apssid">—</b> opens by itself after 5 failed connection attempts (about 75 s),
+          or any time you briefly press the <b>BOOT</b> button (it closes again after 10 minutes unused).</div>
       </div>
       <div class="card box-none" id="wifi-off">
         <h2>Connect to another Wi-Fi</h2>
         <div class="hint" style="margin-top:0">Wi-Fi setup from the web is turned off (System → Server name &amp; features).
-          It is always available again in the <b>PrintServer-Setup</b> hotspot.</div>
+          It is always available in the <b class="apssid">—</b> hotspot (short press on BOOT opens it).</div>
       </div>
     </div>
   </div>
@@ -877,15 +914,17 @@ label.sw input{width:16px;height:16px;accent-color:var(--acc)}
     <div class="grid">
       <div class="card">
         <h2>Server name &amp; features</h2>
-        <input type="text" id="cfg-name" placeholder="printserver" maxlength="63" autocomplete="off">
+        <input type="text" id="cfg-name" placeholder="printer-xxxxxx" maxlength="63" autocomplete="off">
         <div class="hint" style="margin-top:0;margin-bottom:8px">Used as <code>&lt;name&gt;.local</code> (mDNS), DHCP hostname and printer name.
           a-z, 0-9 and '-' only.</div>
+        <input type="password" id="cfg-appass" placeholder="Setup AP password (8-63 chars, empty = keep)" maxlength="63" autocomplete="new-password">
         <label class="sw"><input type="checkbox" id="cfg-mdns"> mDNS / auto-discovery</label>
         <label class="sw"><input type="checkbox" id="cfg-wifiweb"> Wi-Fi setup from this page</label>
         <label class="sw"><input type="checkbox" id="cfg-ota"> Firmware update (OTA)</label>
         <label class="sw"><input type="checkbox" id="cfg-ipp"> IPP server (port 631)</label>
         <label class="sw"><input type="checkbox" id="cfg-usbip"> USB/IP server (port 3240, no password, Linux only)</label>
         <label class="sw"><input type="checkbox" id="cfg-history"> Job history</label>
+        <label class="sw"><input type="checkbox" id="cfg-led"> Status LED (WS2812 on GPIO48)</label>
         <div class="btns"><button class="btn btn-primary btn-sm" onclick="saveSettings()">Save &amp; restart</button></div>
         <div class="hint">The admin page and the setup hotspot can't be turned off, so you can't lock yourself out.</div>
       </div>
@@ -921,7 +960,7 @@ label.sw input{width:16px;height:16px;accent-color:var(--acc)}
       <div class="card">
         <h2>Maintenance</h2>
         <div class="hint" style="margin-top:0">If printing misbehaves after a long uptime, try a restart first.
-          Factory reset clears Wi-Fi, the admin password, the server name and feature switches.</div>
+          Factory reset clears Wi-Fi, the admin password, the server name, the AP password and feature switches.</div>
         <div class="btns">
           <button class="btn btn-sm" onclick="restart()">Restart device</button>
           <button class="btn btn-danger btn-sm" onclick="factoryReset()">Factory reset</button>
@@ -930,8 +969,31 @@ label.sw input{width:16px;height:16px;accent-color:var(--acc)}
     </div>
   </div>
 
-  <!-- ========== Add printer ========== -->
+  <!-- ========== Help ========== -->
   <div class="panel" id="pnl-gd">
+    <div class="card">
+      <h2>Addresses</h2>
+      <div class="two">
+        <div>
+          <p class="k" style="margin-bottom:8px">Wi-Fi network (client)</p>
+          <div class="row"><span class="k">Network</span><span class="v" id="h-ssid">—</span></div>
+          <div class="row"><span class="k">IP address</span><span class="v" id="h-staip">—</span></div>
+          <div class="row"><span class="k">Admin page</span><span class="v" id="h-staweb">—</span></div>
+          <div class="row"><span class="k">Print (RAW)</span><span class="v" id="h-staraw">—</span></div>
+          <div class="row"><span class="k">IPP</span><span class="v" id="h-staipp">—</span></div>
+        </div>
+        <div>
+          <p class="k" style="margin-bottom:8px">Direct via setup AP</p>
+          <div class="row"><span class="k">Network</span><span class="v"><span class="apssid">—</span></span></div>
+          <div class="row"><span class="k">IP address</span><span class="v" id="h-apip">—</span></div>
+          <div class="row"><span class="k">Admin page</span><span class="v" id="h-apweb">—</span></div>
+          <div class="row"><span class="k">Print (RAW)</span><span class="v" id="h-apraw">—</span></div>
+          <div class="row"><span class="k">IPP</span><span class="v" id="h-apipp">—</span></div>
+        </div>
+      </div>
+      <div class="hint">The setup AP opens when no Wi-Fi is saved, after 5 failed connection attempts, or on a short press of BOOT
+        (it then closes after 10 minutes with no device connected).</div>
+    </div>
     <div class="card">
       <h2>Add this printer on a computer</h2>
       <div class="two">
@@ -960,17 +1022,18 @@ label.sw input{width:16px;height:16px;accent-color:var(--acc)}
         </div>
       </div>
       <div class="hint">The driver runs on each computer; the ESP32 only forwards the USB data unchanged, which is why it works
-        with any page language (PCL / PostScript / ESC-P / PJL / host-based GDI). Print address <code>socket://<span class="ipv2">—</span>:9100</code></div>
+        with any page language (PCL / PostScript / ESC-P / PJL / host-based GDI). The steps above show the Wi-Fi network address
+        (or the AP address when there is no Wi-Fi connection): <code>socket://<span class="ipv2">—</span>:9100</code></div>
     </div>
   </div>
 
-  <div class="foot">ESP32-S3 Wi-Fi Print Server &middot; based on LoveLH/ESP32-S3-USB-PrintServer (MIT)</div>
+  <div class="foot">USB Network Printer Server &middot; ESP32-S3 &middot; based on LoveLH/ESP32-S3-USB-PrintServer (MIT)<br>Prakai Nadee &middot; CPE, RMUTI, Thailand</div>
 </div>
 
 <!-- ========== Login ========== -->
 <div class="mask" id="loginMask">
   <div class="login">
-    <h2>Admin login</h2>
+    <h2>Manager Login</h2>
     <p class="hint" id="lgHint" style="margin-bottom:14px">Viewing and changing settings requires admin login.</p>
     <input id="lgUser" type="text" autocomplete="username" placeholder="User">
     <input id="lgPass" type="password" autocomplete="current-password" placeholder="Password">
@@ -996,6 +1059,19 @@ function show(id,on){var e=$(id);if(e)e.style.display=on?'':'none'}
 function toast(m,t){
   var d=document.createElement('div');d.className='tst '+(t||'');d.textContent=m;
   $('toast').appendChild(d);setTimeout(function(){if(d.parentNode)d.parentNode.removeChild(d)},2700);
+}
+function helpAddr(d){
+  var w=d.wifi,s=w.staIp,a=w.apIp,h=w.host||d.name||'';
+  function put(id,t){var e=$(id);if(e)e.textContent=t}
+  put('h-ssid',w.connected?(w.ssid||'—'):'—');
+  put('h-staip',s||'not connected');
+  put('h-staweb',s?('http://'+s+'  ·  http://'+h+'.local'):'—');
+  put('h-staraw',s?('socket://'+s+':9100'):'—');
+  put('h-staipp',s?('ipp://'+s+':631/ipp/print'):'—');
+  put('h-apip',a||'AP off (short-press BOOT to open)');
+  put('h-apweb',a?('http://'+a):'—');
+  put('h-apraw',a?('socket://'+a+':9100'):'—');
+  put('h-apipp',a?('ipp://'+a+':631/ipp/print'):'—');
 }
 function tab(t){
   var ids=['ov','pr','net','sys','gd'];
@@ -1071,14 +1147,16 @@ function fillSettings(d){
   if(cfgLoaded||!d.features) return;
   cfgLoaded=true;
   $('cfg-name').value=d.name||'';
-  ['mdns','wifiweb','ota','ipp','usbip','history'].forEach(function(k){$('cfg-'+k).checked=!!d.features[k]});
+  ['mdns','wifiweb','ota','ipp','usbip','history','led'].forEach(function(k){$('cfg-'+k).checked=!!d.features[k]});
 }
 function saveSettings(){
   var n=$('cfg-name').value.trim().toLowerCase();
   if(!/^[a-z0-9]([a-z0-9-]{0,61}[a-z0-9])?$/.test(n)){toast("Name: a-z, 0-9, '-' (not at start/end), max 63",'err');return}
+  var ap=$('cfg-appass').value;
+  if(ap.length&&(ap.length<8||ap.length>63)){toast('AP password must be 8-63 characters','err');return}
   if(!confirm('Save settings and restart the device?')) return;
-  var b='name='+encodeURIComponent(n);
-  ['mdns','wifiweb','ota','ipp','usbip','history'].forEach(function(k){b+='&'+k+'='+($('cfg-'+k).checked?1:0)});
+  var b='name='+encodeURIComponent(n)+'&appass='+encodeURIComponent(ap);
+  ['mdns','wifiweb','ota','ipp','usbip','history','led'].forEach(function(k){b+='&'+k+'='+($('cfg-'+k).checked?1:0)});
   post('/api/settings',b).then(function(d){
     if(d.success){toast('Saved, restarting…','ok');setTimeout(function(){location.reload()},12000)}
     else if(!d.fail) toast(d.error||'Save failed','err');
@@ -1105,11 +1183,11 @@ function refresh(){
      return r.json();
    })
    .then(function(d){
-     var ip = d.wifi.connected ? d.wifi.ip : '192.168.4.1';
-     var name = d.name || 'printserver';
-     $('topName').textContent = name;
-     document.title = name + ' · Print Server';
-     $('topSub').textContent = (d.printer.mdl||'Printer') + '  ·  ' + ip;
+     var ip = d.wifi.staIp || d.wifi.apIp || '192.168.4.1';
+     var name = d.name || d.wifi.host || '';
+     document.title = name + ' · USB Network Printer Server';
+     $('topSub').textContent = name + '.local  ·  ' + (d.printer.mdl||'Printer') + '  ·  ' + ip;
+     helpAddr(d);
      $('topFw').textContent = 'v' + d.stats.fw;
      $('y-up').textContent = ups(d.stats.uptime);
      $('y-heap').textContent = (d.stats.freeHeap/1024).toFixed(0)+' KB';
@@ -1207,6 +1285,8 @@ function refresh(){
      $('w-retry').textContent=(d.wifi.retryMs/1000)+' s';
      if(d.wifi.fallbackAp) setB('w-fb','b-yellow','On'); else setB('w-fb','b-gray','Off');
 
+     var as=document.getElementsByClassName('apssid');
+     for(var a=0;a<as.length;a++) as[a].textContent=d.wifi.apSsid||'Printer-XXXXXX';
      var ips=document.getElementsByClassName('ipv');
      for(var k=0;k<ips.length;k++) ips[k].textContent=ip;
      var ips2=document.getElementsByClassName('ipv2');
@@ -1281,14 +1361,14 @@ function connectWifi(){
         if(c.state===3){toast('Connection failed: wrong password or weak signal. Old settings kept','err');return}
         if(Date.now()-t0<40000) setTimeout(poll,1500); else toast('Connection timed out, please retry','err');
       }).catch(function(){ if(Date.now()-t0<40000) setTimeout(poll,2000);
-        else toast('Lost contact with the device: if it moved to the new Wi-Fi, join that network and open http://'+($('cfg-name').value||'printserver')+'.local','err'); });
+        else toast('Lost contact with the device: if it moved to the new Wi-Fi, join that network and open http://'+($('cfg-name').value||'printer-xxxxxx')+'.local','err'); });
     })();
   }).catch(function(){toast('Request failed; are you still on the device hotspot?','err')});
 }
 function restart(){ if(confirm('Restart the device?')){post('/api/restart','').then(function(){
   toast('Restarting…','ok');setTimeout(function(){location.reload()},11000)});} }
 function factoryReset(){
-  if(!confirm('Factory reset clears Wi-Fi, the admin password, the server name and feature switches. Continue?')) return;
+  if(!confirm('Factory reset clears Wi-Fi, the admin password, the server name, the AP password and feature switches. Continue?')) return;
   if(!confirm('Really reset to factory settings?')) return;
   post('/api/factory-reset','').then(function(){
     toast('Clearing and restarting…','ok');setTimeout(function(){location.reload()},11000)});
@@ -1350,7 +1430,7 @@ void WebUI::_sendPage() {
 }
 
 // ---------------------------------------------------------------
-// 网页 OTA：multipart 上传，边收边写 flash，不占用大内存
+// Web OTA: multipart upload, written to flash as received, no large memory use
 void WebUI::_handleOtaUpload() {
   HTTPUpload& up = _server.upload();
 
@@ -1358,7 +1438,7 @@ void WebUI::_handleOtaUpload() {
     _otaError = "";
     _otaRejected = false;
 
-    // 1) 必须已登录，且不是出厂默认密码（默认密码刷机 = 形同虚设）
+    // 1) Must be logged in, and not with the factory default password (flashing with the default password = no protection at all)
     if (!_reqToken().length() || !_auth.validate(_reqToken()) || !_auth.hasCustomPassword()) {
       _otaRejected = true;
       _otaError = "Not logged in, or the factory default password is still in use";
@@ -1371,8 +1451,8 @@ void WebUI::_handleOtaUpload() {
       return;
     }
 
-    // 2) config.h 里另外配的 OTA 密码（可选）。表单里 pw 字段排在 firmware 之前，
-    // WebServer::arg() 会查 _postArgs，FILE_START 时已能读到。
+    // 2) Optional separate OTA password configured in config.h. The pw form field comes before firmware,
+    // WebServer::arg() checks _postArgs, so it is already readable at FILE_START.
     if (strlen(OTA_PASSWORD) > 0) {
       if (_server.arg("pw") != String(OTA_PASSWORD)) {
         _otaRejected = true;
@@ -1384,7 +1464,7 @@ void WebUI::_handleOtaUpload() {
 
     Serial.printf("[OTA] Writing: %s\n", up.filename.c_str());
 
-    // 写 flash 前先把打印任务挂起，避免 USB 主机在 flash 操作期间活动导致崩溃
+    // Suspend the print task before writing flash, so USB host activity during flash operations doesn't crash
     otaSuspendPrintTask();
 
     if (!Update.begin(UPDATE_SIZE_UNKNOWN, U_FLASH)) {
@@ -1398,7 +1478,7 @@ void WebUI::_handleOtaUpload() {
   if (_otaRejected || _otaError.length()) return;
 
   if (up.status == UPLOAD_FILE_WRITE) {
-    // 整个上传过程都挡住了 loop()，这里必须喂狗，否则 WDT 会在中途把板子 reset
+    // The whole upload blocks loop(), so the watchdog must be fed here, otherwise the WDT resets the board midway
     esp_task_wdt_reset();
     if (Update.write(up.buf, up.currentSize) != up.currentSize) {
       _otaError = "Flash write failed";
@@ -1415,8 +1495,8 @@ void WebUI::_handleOtaUpload() {
       otaResumePrintTask();
     } else {
       Serial.println("[OTA] Write complete");
-      // 成功路径目前紧接着会在 _handleOta() 里 ESP.restart()，理论上不恢复也不影响，
-      // 这里仍然补上以保持状态对称：万一以后成功路径不再立即重启，不会漏恢复打印任务。
+      // The success path currently calls ESP.restart() right after in _handleOta(), so in theory not resuming doesn't matter,
+      // but resume here anyway to keep state symmetric: if the success path ever stops rebooting immediately, the print task won't be left suspended.
       otaResumePrintTask();
     }
     return;
@@ -1430,8 +1510,8 @@ void WebUI::_handleOtaUpload() {
 }
 
 void WebUI::_handleOta() {
-  // v2.9.7：鉴权只在上传回调的 FILE_START 里做；不带文件的 POST 根本不会进回调，
-  // 旧版会直接回 success 并重启 → 局域网内任何人都能无限重启设备。
+  // v2.9.7: auth is done only in FILE_START of the upload callback; a POST without a file never enters the callback,
+  // so the old version replied success and rebooted -> anyone on the LAN could reboot the device endlessly.
   if (!_otaRejected && !_otaError.length() && !Update.isFinished()) {
     _otaError = "No firmware file received";
   }

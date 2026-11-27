@@ -1,7 +1,7 @@
 #include "print_server.h"
 #include "features.h"
-// v2.6.3：优雅关闭 TCP 连接需要 shutdown(SHUT_WR)。NetworkClient 没暴露 shutdown()，
-// 但 fd() 是 public 的，直接对底层 socket 调用 lwIP 即可。
+// v2.6.3: graceful TCP close needs shutdown(SHUT_WR). NetworkClient does not expose shutdown(),
+// but fd() is public, so call lwIP directly on the underlying socket.
 #include <lwip/sockets.h>
 
 static inline size_t szmin(size_t a, size_t b) { return a < b ? a : b; }
@@ -50,10 +50,10 @@ bool PrintServer::begin() {
 }
 
 // ---------------------------------------------------------------
-//  网页触发的异步操作
+//  Async operations triggered from the web UI
 // ---------------------------------------------------------------
-// 以下 getter 在 Web 线程被调用、写入在打印线程，所以用同一把锁串行化：
-// String 的并发拷贝会踩到已经释放的缓冲区，直接把板子打挂。
+// The getters below are called on the Web thread while writes happen on the print thread, so one lock serializes them:
+// concurrent String copies would touch an already-freed buffer and crash the board.
 
 void PrintServer::requestTestPage() {
   if (_opLock && xSemaphoreTake(_opLock, pdMS_TO_TICKS(20)) == pdTRUE) {
@@ -104,13 +104,13 @@ String PrintServer::resetMsg() {
 }
 
 // ---------------------------------------------------------------
-//  IPP 作业通道互斥（v2.7.0）
-//  IPP 的 Print-Job 走"边收边转"，数据由 IPP 侧直接写 USB。
-//  这里负责保证同一时刻只有一条通路在写打印机 —— 两条同时写会把
-//  打印机的数据流交错成乱码（比"打印失败"更难查）。
+//  IPP job channel mutual exclusion (v2.7.0)
+//  IPP Print-Job is "forward while receiving"; the IPP side writes data directly to USB.
+//  This ensures only one path writes to the printer at any moment -- two concurrent writers would
+//  interleave the printer's data stream into garbage (harder to debug than "print failed").
 // ---------------------------------------------------------------
 bool PrintServer::beginExternalJob(const char* clientIP) {
-  // v2.9.7：检查+占用必须原子（IPP 任务与打印任务同核时间片轮转）
+  // v2.9.7: check+claim must be atomic (IPP task and print task time-slice on the same core)
   portENTER_CRITICAL(&_chanMux);
   bool busy = _currentJob.active || _extJobActive;
   if (!busy) { _extJobActive = true; _currentJob.active = true; }
@@ -169,8 +169,8 @@ void PrintServer::endExternalJob(bool success, size_t bytes) {
              _currentJob.clientIP);
   }
   _recordJob(success, bytes, ms);
-  // 顺序：先 active=false 再放通道。反过来的话打印任务会在中间窗口里
-  // 把这份 IPP 作业当成 :9100 作业"完成"一次（多记一单、可能多走一张纸）。
+  // Order: set active=false first, then release the channel. Reversed, the print task could, in the window between,
+  // "complete" this IPP job as a :9100 job (one extra job counted, possibly an extra sheet fed).
   portENTER_CRITICAL(&_chanMux);
   _currentJob.active = false;
   _extJobActive = false;
@@ -180,11 +180,11 @@ void PrintServer::endExternalJob(bool success, size_t bytes) {
 
 // ---------------------------------------------------------------
 void PrintServer::_runPendingOps() {
-  // OTA 写 flash 期间绝对不能碰打印机：打印任务已暂停、USB 已断开，
-  // 此时发测试页只会写进一台半死的机器（实测表现为 txErrors 累加）。
+  // Never touch the printer while OTA writes flash: the print task is paused and USB is disconnected,
+  // a test page now would only be written to a half-dead device (observed as txErrors accumulating).
   extern volatile bool g_otaBusy;
   if (g_otaBusy) return;
-  // 有正式作业在跑时不抢打印通道，等操作窗口
+  // Do not grab the print channel while a real job is running; wait for an operation window
   if (_currentJob.active || _clientAlive()) return;
 
   bool doTest = false, doReset = false;
@@ -220,16 +220,16 @@ void PrintServer::_runPendingOps() {
   }
 }
 
-// WiFi 断线重连后：TCP 监听有时会跟着接口一起失效，这里重新起一次，
-// 并把上一轮可能已经半死的连接清掉，避免"能 ping 通但打印机连不上"。
-// v2.9.7：只置标志，由打印任务自己执行。旧版在 loop()（core1）里直接
-// stop() _client / 重启 _server，而打印任务（core0）同时在读写它们 → use-after-free。
+// After WiFi reconnects: the TCP listener sometimes dies along with the interface, so restart it here,
+// and drop any half-dead connection from the previous round, avoiding "ping works but printer unreachable".
+// v2.9.7: only set a flag; the print task performs it itself. Old versions directly, in loop() (core1),
+// stop()ed _client / restarted _server while the print task (core0) was reading/writing them -> use-after-free.
 void PrintServer::onNetworkUp() {
   _netUpReq = true;
 }
 
 void PrintServer::_doNetworkUp() {
-  if (_clientAlive()) { _client.stop(); _closeSentMs = 0; }   // 链路已断，发 FIN 没意义
+  if (_clientAlive()) { _client.stop(); _closeSentMs = 0; }   // link is down, sending FIN is pointless
   if (_currentJob.active && !_extJobActive) _abortJob("WiFi reconnected");
   _server.begin();
   _server.setNoDelay(true);
@@ -239,23 +239,23 @@ void PrintServer::_doNetworkUp() {
 void PrintServer::task() {
   if (_netUpReq) { _netUpReq = false; _doNetworkUp(); }
 
-  // 网页请求的测试页 / 复位在空闲时执行（会阻塞，绝不能在 Web 线程里做）
+  // Test page / reset requested from the web run when idle (they block, never do them on the Web thread)
   _runPendingOps();
 
-  // v2.6.3：已发 FIN 但 fd 还没到释放时刻的连接，在这里收尾。
-  // 顺序很重要：必须在收尾状态机之前 —— 状态机要用 _client 做最后的回读搬运。
+  // v2.6.3: finish off connections that have sent FIN but whose fd is not yet due for release.
+  // Order matters: must run before the finish state machine -- it uses _client for the final read-back pumping.
   _releaseClientIfDue();
 
-  // 上一份作业的收尾状态机放在最前面：它必须能连续推进，
-  // 否则补 FF（Epson 走纸 NAK 数秒）会把整个 task() 堵住，
-  // :9100 期间既不 accept 也不读数据 —— 就是"打完一份要等很久才能打下一份"。
+  // The previous job's finish state machine goes first: it must be able to advance continuously,
+  // otherwise the trailing FF (Epson NAKs for seconds while feeding paper) would block the whole task(),
+  // and :9100 would neither accept nor read data meanwhile -- i.e. "after one job, a long wait before the next".
   if (_finStage != FIN_IDLE) _runFinish();
 
-  // --- 作业超时自愈 ---
-  // 连上却不发数据、或长时间无收发的连接会让 _currentJob 永远 active，
-  // 从而拒绝之后所有打印（表现为"打印失灵，重启才好"）。这里强制回收，无需重启。
-  // ⚠️ IPP 作业占用通道时（_extJobActive），这些判定要跳过：
-  //    IPP 的进度由 IPP 侧自己管，而且大作业本来就可能长时间没有新数据。
+  // --- Job timeout self-healing ---
+  // A connection that connects but sends no data, or stays idle for long, keeps _currentJob active forever,
+  // rejecting all later prints (seen as "printing broken until reboot"). Force-reclaim here, no reboot needed.
+  // ⚠️ While an IPP job holds the channel (_extJobActive), skip these checks:
+  //    IPP progress is managed by the IPP side, and large jobs may legitimately go long without new data.
   if (_currentJob.active && !_extJobActive) {
     unsigned long now    = millis();
     unsigned long idle   = now - _lastActivityMs;
@@ -267,24 +267,24 @@ void PrintServer::task() {
     } else if (_currentJob.bytesReceived > 0 &&
                _currentJob.bytesSent == _currentJob.bytesReceived &&
                !_client.available() && idle > JOB_DATA_IDLE_END_MS) {
-      // RAW 9100 没有长度/EOJ 握手。Windows 发完会等服务端关闭，服务端若也等客户端
-      // 关闭，就会双方互等到系统超时（实测约 60 秒），后续队列全部堵住。
-      // 已收字节全部成功交给 USB 且 TCP 静默一小段时间，判定本作业正常结束。
+      // RAW 9100 has no length/EOJ handshake. Windows waits for the server to close after sending; if the server also waits
+      // for the client to close, both wait until the system timeout (observed ~60 s) and the whole queue stalls.
+      // All received bytes successfully handed to USB and TCP quiet for a short while => the job ended normally.
       //
-      // v2.6.3：这里**主动结束作业**（记账 + 补 FF + 发 FIN），不再只 stop() 连接。
-      // 老写法靠 "stop() 之后 connected() 变 false" 来触发下面的作业结束分支，
-      // 在对端已 shutdown(SHUT_WR) 的半关闭连接上等不到那个 false，
-      // 作业就会一直 active 挂死 —— 实测固件 0.57 秒就记账完成、客户端 45 秒收不到 FIN，
-      // Windows 因此认为作业未完成，后续任务全部堆在队列里。
+      // v2.6.3: here we **actively finish the job** (accounting + trailing FF + send FIN), not just stop() the connection.
+      // The old code relied on "connected() becomes false after stop()" to trigger the job-end branch below,
+      // but on a half-closed connection where the peer already did shutdown(SHUT_WR) that false never comes,
+      // so the job stays active and hangs -- observed: firmware accounted in 0.57 s, client got no FIN for 45 s,
+      // so Windows considered the job unfinished and all later jobs piled up in the queue.
       Serial.printf("[Print] All data delivered, TCP quiet for %lums, finishing job normally\n", idle);
       _finishJobSuccess();
     } else if (idle > JOB_IDLE_TIMEOUT_MS) {
       Serial.printf("[Print] Job idle timeout (no traffic for %lus), forcing end\n", idle / 1000);
       _abortJob("Job idle timeout");
     } else if (noTx > JOB_TX_STALL_MS) {
-      // 通道看门狗：作业还挂着，但迟迟送不进打印机 —— 打印机多半已经"叫不应"。
-      // 必须放弃并释放连接槽，否则这台机器会被反复重试的客户端持续占用，
-      // 其他人发过来的打印永远排不上队。
+      // Channel watchdog: the job is still pending but cannot get into the printer -- the printer is most likely "unresponsive".
+      // Must give up and free the connection slot, otherwise a client retrying over and over keeps the device occupied,
+      // and prints sent by anyone else never get queued.
       Serial.printf("[Print] Send stalled for %lus (rx %u / tx %u), printer considered lost, abandoning job\n",
                     noTx / 1000, (unsigned)_currentJob.bytesReceived,
                     (unsigned)_currentJob.bytesSent);
@@ -296,16 +296,16 @@ void PrintServer::task() {
   }
 
   if (_server.hasClient()) {
-    // 收尾进行中也接受新连接 —— 这是 v2.6.1 的关键改动。
-    // 收尾只是对"已经打完的作业"做善后（补 FF、回读应答），不该拦住下一份作业：
-    // Windows 队列在上一份完成后会立刻提交下一份，若此刻拒绝，Windows 要重试，
-    // 用户感知就是"打完要等很久才能再打"。
-    // 收尾阶段 _currentJob.active 已是 false，新连接可以安全接管通道。
+    // Accept new connections even while finishing -- the key change of v2.6.1.
+    // Finishing is only cleanup for "an already printed job" (trailing FF, read-back reply) and should not block the next job:
+    // the Windows queue submits the next job right after the previous completes; if refused now, Windows must retry,
+    // and the user perceives "a long wait before printing again".
+    // During finishing _currentJob.active is already false, so a new connection can safely take over the channel.
     //
-    // v2.6.3：判据还要排除"已发 FIN、fd 等待释放"的状态 —— shutdown(SHUT_WR)
-    // 只关写方向，connected() 会继续返回 true，这些连接同样是"已经干完活"的，
-    // 不该再拦住下一份作业。
-    // v2.7.0：IPP 作业占用通道时也要拒绝 —— 两条通路同时写 USB 会把数据交错成乱码。
+    // v2.6.3: the check must also exclude the "FIN sent, fd awaiting release" state -- shutdown(SHUT_WR)
+    // only closes the write direction and connected() keeps returning true; these connections have also "finished their work"
+    // and should not block the next job.
+    // v2.7.0: also refuse while an IPP job holds the channel -- two paths writing USB at once would interleave the data into garbage.
     if (_clientAlive() && _finStage == FIN_IDLE && _closeSentMs == 0 && !_extJobActive) {
       WiFiClient rejected = _server.accept();
       _rejectedCount++;
@@ -313,12 +313,12 @@ void PrintServer::task() {
                     rejected.remoteIP().toString().c_str(), (unsigned)_rejectedCount);
       rejected.stop();
     } else {
-      // 收尾还没跑完就来了新作业：先把上一份的善后收掉（不阻塞），再接管。
-      // ⚠️ v2.7.3：IPP 作业占用通道时**不能接管** ——
-      //    _client 一旦被 accept 覆盖，正在跑的 :9100 作业的连接就丢了；
-      //    而且 _currentJob 会被重置（bytesReceived 清零），IPP 作业的状态也就乱了。
+      // A new job arrived before finishing completed: wrap up the previous one's cleanup first (non-blocking), then take over.
+      // ⚠️ v2.7.3: **must not take over** while an IPP job holds the channel --
+      //    once _client is overwritten by accept, the connection of the running :9100 job is lost;
+      //    also _currentJob would be reset (bytesReceived cleared), corrupting the IPP job state.
       if (_extJobActive) {
-        // 直接拒绝这次连接，别抢通道
+        // Just refuse this connection, do not grab the channel
         WiFiClient rejected = _server.accept();
         _rejectedCount++;
         Serial.printf("[Print] IPP job in progress, rejecting connection from %s (rejected %u total)\n",
@@ -331,15 +331,15 @@ void PrintServer::task() {
           static const uint8_t ff = 0x0C;
           _printer.sendData(&ff, 1, CTRL_WRITE_TIMEOUT_MS);
         }
-        // 新作业要接管 _client 了，这里必须把旧 fd 彻底释放 ——
-        // 否则 stop() 之后紧接着 accept() 会复用到同一个 fd 编号，
-        // 上一份作业的连接状态和新作业混在一起，排障时完全看不出问题在哪。
+        // The new job is about to take over _client, so the old fd must be fully released here --
+        // otherwise accept() right after stop() reuses the same fd number,
+        // mixing the previous job's connection state with the new job, making troubleshooting impossible.
         if (_clientAlive()) _client.stop();
         _closeSentMs = 0;
         _finStage = FIN_IDLE;
         Serial.println("[Print] New job arrived, ending wrap-up early");
       }
-      // v2.9.7：用临界区原子地占通道，防止 IPP 任务在"检查"和"置位"之间插进来
+      // v2.9.7: claim the channel atomically in a critical section, so the IPP task cannot slip in between "check" and "set"
       bool chanFree, wasActive;
       portENTER_CRITICAL(&_chanMux);
       wasActive = _currentJob.active;
@@ -360,16 +360,16 @@ void PrintServer::task() {
         _currentJob.bytesSent     = 0;
         _currentJob.bytesReturned = 0;
         _currentJob.startTime     = millis();
-        _resetJobBytes();   // 上一份作业的头/尾字节不能带到这一份来
+        _resetJobBytes();   // the previous job's head/tail bytes must not carry over to this one
         strncpy(_currentJob.clientIP, _client.remoteIP().toString().c_str(),
                 sizeof(_currentJob.clientIP) - 1);
         _currentJob.clientIP[sizeof(_currentJob.clientIP) - 1] = 0;
         _lastActivityMs = millis();
         _lastSentMs     = millis();
-        // 是否发 ESC @ 复位由机型特征库决定（库里 HP 一类 @PJL 流机型被禁止，
-        // 因为作业开头塞 ESC @ 会让它们卡在"正在打印文档"不出纸）。
+        // Whether to send ESC @ reset is decided by the model quirk DB (HP-like @PJL stream models are forbidden in the DB,
+        // because ESC @ at job start leaves them stuck at "Printing document" with no paper output).
         if (_printer.wantsEscReset()) {
-          // 清掉上一个（可能中断的）作业残留状态，避免半截光栅数据污染本次打印导致错位。
+          // Clear leftover state of the previous (possibly interrupted) job so half raster data does not misalign this print.
           _resetPrinter();
         }
         Serial.printf("[Print] New job from %s\n", _currentJob.clientIP);
@@ -377,31 +377,31 @@ void PrintServer::task() {
     }
   }
 
-  // 收尾进行中就不要再去读客户端了：
-  // 此时 _currentJob.active 已置 false，_handleClient() 会把连接上残留的数据
-  // 当成"新作业"记进 bytesReceived，进而触发 _abortJob 打断正在进行的收尾
-  // （表现为打印明明成功，日志却报"连接中断"）。收尾阶段只搬运回读数据。
-  // 同理，已发 FIN 等待释放的连接（_closeSentMs != 0）也不能再读 —— 它已经收工了。
+  // Do not read from the client while finishing:
+  // _currentJob.active is already false at this point, and _handleClient() would count leftover data on the connection
+  // as a "new job" in bytesReceived, triggering _abortJob and interrupting the ongoing finish
+  // (seen as the print actually succeeding while the log reports "connection interrupted"). Only pump read-back during finishing.
+  // Likewise, a connection that sent FIN and awaits release (_closeSentMs != 0) must not be read either -- it is done.
   if (_finStage != FIN_IDLE || _closeSentMs != 0) {
     _pumpBackToClient();
   } else if (_clientAlive() && _client.connected()) {
     _handleClient();
   } else {
-    // 没有作业在跑：打印机若自由回吐状态数据也不能让它把缓冲塞满，定期清掉。
+    // No job running: if the printer freely emits status data, do not let it fill the buffer; drain it periodically.
     if (_rxScratch) {
-      while (_printer.readData(_rxScratch, RX_SCRATCH) > 0) { /* 丢弃 */ }
+      while (_printer.readData(_rxScratch, RX_SCRATCH) > 0) { /* discard */ }
     }
   }
 
-  // ⚠️ v2.7.3：IPP 作业占用通道时（_extJobActive）**必须跳过**这段。
-  //    IPP 作业会把 _currentJob.active 置 true（用来占住通道、拒绝 :9100 新连接），
-  //    但它的进度由 IPP 侧自己管、_currentJob 里的字节数一直是 0。
-  //    如果这里照常结算：partial = (0 < 0) = false → 走"成功"分支
-  //    → 既凭空记一次成功作业，又按机型策略**往打印机补一个 FF**
-  //    → 打印机会莫名走一张白纸，而且 IPP 作业的状态被反复清掉。
+  // ⚠️ v2.7.3: while an IPP job holds the channel (_extJobActive) this block **must be skipped**.
+  //    An IPP job sets _currentJob.active to true (to hold the channel and refuse new :9100 connections),
+  //    but its progress is managed by the IPP side and the byte counts in _currentJob stay 0.
+  //    If settled here as usual: partial = (0 < 0) = false -> takes the "success" branch
+  //    -> both records a phantom successful job and, per model policy, **sends an extra FF to the printer**
+  //    -> the printer mysteriously feeds a blank sheet, and the IPP job state gets cleared repeatedly.
   if (!_clientAlive() && _currentJob.active && !_extJobActive) {
-    // 收发的字节数不一致 = 连接中途断开（半截作业）。标记失败并复位打印机，
-    // 否则残留状态会让下次打印从半截图续打，造成错位 / 重影。
+    // Sent and received byte counts differ = connection dropped midway (partial job). Mark failed and reset the printer,
+    // otherwise leftover state makes the next print resume from the partial image, causing misalignment / ghosting.
     bool partial = (_currentJob.bytesSent < _currentJob.bytesReceived);
     if (partial) {
       unsigned long ms = millis() - _currentJob.startTime;
@@ -413,7 +413,7 @@ void PrintServer::task() {
       Serial.printf("[Print] Job finished: %s\n", _lastJob);
       _recordJob(false, _currentJob.bytesReceived, ms);
       _currentJob.active = false;
-      // 同理：打印机里留了半截数据，先自愈再复位，别让它卡到要人工断电。
+      // Likewise: the printer holds partial data; self-heal first then reset, so it does not hang until a manual power cycle.
       _printer.recover();
       _resetPrinter();
     } else {
@@ -422,15 +422,15 @@ void PrintServer::task() {
   }
 }
 
-// 作业正常结束的统一入口（v2.6.3）。
-// 两个调用点：① 数据全量下发 + TCP 静默；② 客户端主动断开且收发字节数一致。
-// 职责：记账 → 决定补不补 FF → 补 FF → 给客户端发 FIN 关连接。
+// Unified entry point for normal job completion (v2.6.3).
+// Two call sites: ① all data delivered + TCP quiet; ② client disconnected and sent/received byte counts match.
+// Duties: accounting -> decide whether to add FF -> add FF -> send FIN to the client and close.
 //
-// 为什么必须在这里发 FIN（而不是像 v2.6.2 之前那样只 _client.stop()）：
-// Windows 打印后台判定"这份作业打完"靠的就是读到对端的 FIN。
-// 实测（1390 / 192.168.11.205）只用 stop() 的后果：
-//   固件侧 0.57 秒就记账 "已完成 35.9 KB"，客户端却 45~90 秒收不到 FIN；
-//   Spooler 认为作业仍在打印，后续任务全堆在队列里等 TCP 超时。
+// Why FIN must be sent here (instead of only _client.stop() as before v2.6.2):
+// the Windows spooler decides "this job is done" precisely by reading the peer's FIN.
+// Observed (1390 / 192.168.11.205) consequence of only stop():
+//   firmware accounted "Completed 35.9 KB" in 0.57 s, yet the client got no FIN for 45~90 s;
+//   the Spooler thought the job was still printing and all later jobs piled up waiting for TCP timeout.
 void PrintServer::_finishJobSuccess() {
   unsigned long ms = millis() - _currentJob.startTime;
   _lastJobMs = ms;
@@ -442,16 +442,16 @@ void PrintServer::_finishJobSuccess() {
   _recordJob(true, _currentJob.bytesReceived, ms);
   _currentJob.active = false;
 
-  // 只做"要不要补 FF"的决策。真正补发 + 回读等待 + 发 FIN + 关连接
-  // 全部交给 _runFinish() 状态机分轮完成（v2.6.1 起）。
-  // 原因：补 FF 是同步 USB 写，Epson 走纸时会 NAK 数秒；老代码把这段连同
-  // 回读等待一起塞在 task() 里，期间 :9100 既不 accept 也不读数据，
-  // 实测表现就是"打完一份要等很久才能打下一份"。
+  // Only decide "whether to add FF". The actual sending + read-back wait + FIN + close
+  // are all done step by step by the _runFinish() state machine (since v2.6.1).
+  // Reason: the trailing FF is a synchronous USB write, and Epson NAKs for seconds while feeding; old code put it together with
+  // the read-back wait in task(), during which :9100 neither accepted nor read data,
+  // observed as "after one job, a long wait before the next".
   bool needFf = false;
   if (_currentJob.bytesSent > 0) {
     PrinterTailPolicy tp = _printer.tailPolicy();
     if (tp == TAIL_FF) {
-      needFf = true;                                     // 机型库明确要求（ESC/P 等）
+      needFf = true;                                     // explicitly required by the model DB (ESC/P etc.)
     } else if (tp == TAIL_AUTO) {
       needFf = _printer.wantsFormfeed() && !_jobSelfTerminated();
     }
@@ -464,31 +464,31 @@ void PrintServer::_finishJobSuccess() {
   Serial.printf("[Print] Job finished: %s\n", _lastJob);
 
   if (_clientAlive()) {
-    _startFinish(needFf);          // 走状态机：回读 → 补 FF → 发 FIN → 释放
+    _startFinish(needFf);          // via state machine: read-back -> FF -> FIN -> release
   } else {
-    // 客户端已经不在了：没有回读对象，同步补完 FF 就收工。
-    // 仍然交给状态机去发 FIN —— shutdown(SHUT_WR) 之后 connected() 会继续返回
-    // true（只关了写方向），不推进状态机的话连接会一直占着通道，
-    // 下一份作业进不来。
+    // Client is already gone: nothing to read back; add FF synchronously and finish.
+    // Still let the state machine send FIN -- after shutdown(SHUT_WR) connected() keeps returning
+    // true (only the write direction is closed); without advancing the state machine the connection keeps holding the channel,
+    // and the next job cannot get in.
     if (needFf) _printer.sendData((const uint8_t*)"\x0C", 1, CTRL_WRITE_TIMEOUT_MS);
     _startFinish(false);
   }
 }
 
-// 把打印机经 Bulk IN 回吐的数据写回 TCP。这就是"双向支持"的实现：
-// Windows 端口查 PJL 状态、macOS 问缺纸/卡纸、票据机回 ACK，全走这条反向通道。
+// Write data the printer returns via Bulk IN back to TCP. This is how "bidirectional support" is implemented:
+// Windows port PJL status queries, macOS out-of-paper/jam queries, receipt printer ACKs all use this reverse channel.
 size_t PrintServer::_pumpBackToClient() {
-  // 用 fd() 而不是 connected() 判断：对端 shutdown(SHUT_WR) 之后 connected() 变 false，
-  // 但它的**读方向还开着** —— 这正是 Windows 双向支持等待收尾应答的场景，
-  // 这时候把回读丢掉就等于告诉电脑"打印机没反应"。
+  // Use fd() rather than connected(): after the peer does shutdown(SHUT_WR) connected() becomes false,
+  // but its **read direction is still open** -- exactly the case where Windows bidi waits for the finish reply,
+  // and dropping the read-back now would tell the PC "the printer is not responding".
   if (!_clientAlive() || _rxScratch == nullptr) return 0;
   size_t total = 0;
-  for (int i = 0; i < 8; i++) {          // 每轮最多搬 8 次，避免独占任务
+  for (int i = 0; i < 8; i++) {          // at most 8 transfers per round, to avoid hogging the task
     int n = _printer.readData(_rxScratch, RX_SCRATCH);
     if (n <= 0) break;
-    // 客户端不读数据时不硬写：lwIP 发送缓冲塞满后 write() 会一直阻塞，
-    // 网络抖动期间这足以把整个打印任务卡死（进而触发看门狗重启）。
-    // 状态回读丢几个字节无所谓，卡住才是灾难。
+    // Do not force writes when the client is not reading: once the lwIP send buffer is full write() blocks indefinitely,
+    // and during network jitter that is enough to freeze the whole print task (then trigger a watchdog reboot).
+    // Losing a few status read-back bytes is fine; getting stuck is a disaster.
     size_t space = (size_t)_client.availableForWrite();
     if (space == 0) break;
     if (space < (size_t)n) n = (int)space;
@@ -502,14 +502,14 @@ size_t PrintServer::_pumpBackToClient() {
 }
 
 void PrintServer::_handleClient() {
-  // 连接一进来就先把打印机已回吐的数据搬回去，哪怕客户端这会儿还没发任何东西
-  // （Windows 的双向状态查询经常就是这样：它发一小段查询，等着听打印机的回答）。
+  // As soon as the connection arrives, pump back data the printer already returned, even if the client has sent nothing yet
+  // (Windows bidi status queries often work like this: it sends a short query and waits to hear the printer's answer).
   _pumpBackToClient();
 
   if (!_client.available()) return;
 
-  // 打印机没接上：直接终止本作业，不要空转读取（否则 _currentJob 一直 active、
-  // 连接也不关，会卡住后续所有打印，表现为“收不到”）
+  // Printer not attached: abort this job immediately, do not spin reading (otherwise _currentJob stays active,
+  // the connection never closes, all later prints get stuck, seen as "not received")
   if (_printer.getState() == PRINTER_DISCONNECTED) {
     size_t dropped = 0;
     while (_client.available()) {
@@ -523,7 +523,7 @@ void PrintServer::_handleClient() {
   }
 
   while (_client.available()) {
-    // _bufferSize 可能因 PSRAM 分配失败退到 8KB，不能超过它（旧版会堆溢出）
+    // _bufferSize may fall back to 8KB if PSRAM allocation fails; must not exceed it (old versions overflowed the heap)
     size_t want = szmin((size_t)_client.available(), szmin((size_t)PRINT_CHUNK, _bufferSize));
     size_t n = _client.read(_buffer, want);
     if (n == 0) break;
@@ -536,26 +536,26 @@ void PrintServer::_handleClient() {
     int sent = _printer.sendData(_buffer, n);
     if (sent > 0) {
       _currentJob.bytesSent += (size_t)sent;
-      // 一次 sendData 可能阻塞到 30 秒（打印机忙时 NAK），回来后立刻 Activity
-      // 刷新 + 把这段时间里打印机回吐的数据搬回客户端。
+      // One sendData may block up to 30 s (NAK while the printer is busy); on return immediately refresh Activity
+      // and pump back data the printer returned during that time to the client.
       _lastActivityMs = millis();
       _lastSentMs     = millis();
       _pumpBackToClient();
     } else {
-      // 发送失败：终止本作业并复位打印机，绝不能把后半截残流继续塞给打印机，
-      // 否则打印机状态机错位，重试时新作业被当成旧像素吞掉 → 错位 / 重影。
+      // Send failed: abort this job and reset the printer; never keep feeding the remaining stream to the printer,
+      // otherwise its state machine misaligns and on retry the new job is swallowed as old pixels -> misalignment / ghosting.
       _abortJob("USB send error - " + _printer.getLastError());
       return;
     }
 
-    yield();   // 让 Web 管理界面有机会响应
+    yield();   // give the web admin UI a chance to respond
   }
 }
 
-// --- 作业头/尾字节跟踪 ------------------------------------------
-// 只留开头/结尾各 24 字节，够判断语言与收尾方式，又不占内存。
+// --- Job head/tail byte tracking ------------------------------------------
+// Keep only the first/last 24 bytes each: enough to identify the language and finish style, without using memory.
 void PrintServer::_noteHead(const uint8_t* d, size_t n) {
-  if (n == 0 || _jobHeadLen >= JOB_HEAD_KEEP) return;   // 只记最前面那一段
+  if (n == 0 || _jobHeadLen >= JOB_HEAD_KEEP) return;   // only record the very first segment
   size_t take = szmin(n, JOB_HEAD_KEEP - _jobHeadLen);
   memcpy(_jobHead + _jobHeadLen, d, take);
   _jobHeadLen += take;
@@ -578,29 +578,29 @@ void PrintServer::_noteTail(const uint8_t* d, size_t n) {
   _jobTailLen += n;
 }
 
-// 驱动自己在末尾收尾了吗？
-// 实测各家的收尾花样（03F0:622A 装的 HP LaserJet MFP M129-M134 PCLm-S 驱动，
-// 179.4 KB 作业尾部实测为 "ef\n181436\n%%EOF\n" —— 是 PDF 系收尾，既不是 UEL 也不是 FF）：
-//   - 以 FF(0x0C) 结尾             —— PCL/ESC-P 系
-//   - 尾部含 UEL ESC%-12345X       —— PJL 系（PCL5/PCL6）
-//   - 尾部含 "%%EOF"               —— PCLm / PDF 系
-//   - 尾部含 "@PJL EOJ"            —— PJL 作业结束命令
-//   - 尾部含 "JE" + BC=1          —— Epson ESC/P2 Remote Mode 的 "*JE BC=1 00"
-//                                     （flush 打印机缓冲；Epson 1390 实测尾部 =
-//                                      "REMOTE1" + "JE BC=1 00" + ESC 00 00 00）
-//   - 尾部含 ESC 00 00 00          —— Epson 退出 Remote Mode 的终止符
+// Did the driver finish the job itself at the end?
+// Finish styles observed across vendors (03F0:622A with the HP LaserJet MFP M129-M134 PCLm-S driver,
+// the tail of a 179.4 KB job was observed as "ef\n181436\n%%EOF\n" -- a PDF-style finish, neither UEL nor FF):
+//   - ends with FF(0x0C)            -- PCL/ESC-P family
+//   - tail contains UEL ESC%-12345X -- PJL family (PCL5/PCL6)
+//   - tail contains "%%EOF"         -- PCLm / PDF family
+//   - tail contains "@PJL EOJ"      -- PJL end-of-job command
+//   - tail contains "JE" + BC=1     -- Epson ESC/P2 Remote Mode "*JE BC=1 00"
+//                                     (flushes the printer buffer; Epson 1390 observed tail =
+//                                      "REMOTE1" + "JE BC=1 00" + ESC 00 00 00)
+//   - tail contains ESC 00 00 00    -- Epson terminator for exiting Remote Mode
 bool PrintServer::_jobSelfTerminated() const {
   if (_jobTailLen == 0) return false;
-  if (_jobTail[_jobTailLen - 1] == 0x0C) return true;          // 换页符
+  if (_jobTail[_jobTailLen - 1] == 0x0C) return true;          // form feed
 
   struct Sig { const char* s; size_t n; };
   static const Sig sigs[] = {
-    {"\x1B" "%-12345X", 9},   // UEL（PJL 系）
+    {"\x1B" "%-12345X", 9},   // UEL (PJL family)
     {"%%EOF",          5},   // PCLm / PDF
-    {"@PJL EOJ",       8},   // PJL 作业结束命令
-    {"\x04",           1},   // PostScript 的作业结束符 Ctrl-D
-    {"\x1B" "\x00\x00\x00", 4},   // Epson 退出 ESC/P2 Remote Mode
-    {"JE",             2},   // Epson "*JE BC=1 00"（flush 缓冲）
+    {"@PJL EOJ",       8},   // PJL end-of-job command
+    {"\x04",           1},   // PostScript end-of-job Ctrl-D
+    {"\x1B" "\x00\x00\x00", 4},   // Epson exit ESC/P2 Remote Mode
+    {"JE",             2},   // Epson "*JE BC=1 00" (flush buffer)
   };
   for (size_t k = 0; k < sizeof(sigs) / sizeof(sigs[0]); k++) {
     const uint8_t* p = (const uint8_t*)sigs[k].s;
@@ -627,12 +627,12 @@ String PrintServer::getJobTailHex() const { return hexOf(_jobTail, _jobTailLen);
 String PrintServer::getJobHeadHex() const { return hexOf(_jobHead, _jobHeadLen); }
 
 void PrintServer::_resetPrinter() {
-  // 机型库是最终裁决。HP PCLm/GDI 等主机型收到 ESC @ 会污染当前语言状态，
-  // 异常路径也绝不能绕过 Q_NO_ESC_RESET。
+  // The model DB has the final say. Host-based models such as HP PCLm/GDI get their current language state corrupted by ESC @,
+  // and the error path must never bypass Q_NO_ESC_RESET either.
   if (!_printer.wantsEscReset() || _printer.getState() != PRINTER_READY) return;
-  static const uint8_t resetSeq[] = {0x1B, '@'};  // ESC @ 打印机初始化
-  // 短超时：这是控制性写入，不是业务数据。打印机若已死，2 秒足够判定，
-  // 绝不能让这 2 个字节把 task() 堵住 30 秒（见 config.h 的 CTRL_WRITE_TIMEOUT_MS）。
+  static const uint8_t resetSeq[] = {0x1B, '@'};  // ESC @ printer initialize
+  // Short timeout: this is a control write, not job data. If the printer is dead, 2 s is enough to tell,
+  // and these 2 bytes must never block task() for 30 s (see CTRL_WRITE_TIMEOUT_MS in config.h).
   _printer.sendData(resetSeq, sizeof(resetSeq), CTRL_WRITE_TIMEOUT_MS);
 }
 
@@ -642,38 +642,38 @@ void PrintServer::_abortJob(const String& reason) {
     snprintf(_lastJob, sizeof(_lastJob), "Failed: %s", reason.c_str());
     _recordJob(false, _currentJob.bytesReceived, millis() - _currentJob.startTime);
   }
-  // 作业被掐断 = 打印机里还留着半截数据流。不主动收尸的话它会一直 NAK 批量 OUT，
-  // 下一个作业照样打不进去 —— 过去只能让用户拔电。先自愈，再补复位序列。
+  // Job cut off = the printer still holds a partial data stream. Without active cleanup it keeps NAKing bulk OUT,
+  // and the next job cannot get in either -- in the past the user had to unplug the power. Self-heal first, then send the reset sequence.
   _printer.recover();
   _resetPrinter();
-  // v2.6.3：失败也走优雅关闭。让客户端立刻读到 FIN，才能马上结束这次尝试
-  // 而不是挂在 TCP 超时上 —— 否则 Windows 会把它算成"作业还在跑"，
-  // 队列里的下一份迟迟提交不上来。
+  // v2.6.3: failures also use a graceful close. The client must read FIN immediately to end this attempt right away
+  // instead of hanging on a TCP timeout -- otherwise Windows counts it as "job still running",
+  // and the next job in the queue is not submitted for a long time.
   _closeClient();
   _currentJob.active = false;
-  // 收尾状态机若还挂在这一份作业上，直接作废，别让它继续操作已经关掉的连接
+  // If the finish state machine is still tied to this job, cancel it so it does not keep operating on a closed connection
   _finStage = FIN_IDLE;
 }
 
 // ---------------------------------------------------------------
-//  作业收尾状态机（v2.6.1 起，v2.6.3 加入 FIN 阶段）
+//  Job finish state machine (since v2.6.1, FIN stage added in v2.6.3)
 //
-//  为什么需要它：老代码在 task() 里同步做三件事 ——
-//    ① 300ms 死等打印机回读应答、② 补 FF（Epson 走纸时 NAK 数秒）、③ 关连接。
-//  这三件事串起来能把 task() 堵住好几秒，而 task() 同时还要负责 :9100 的
-//  accept 与读数据。结果就是"打完一份，下一份要等很久才进得来"。
+//  Why it is needed: old code did three things synchronously in task() --
+//    ① a 300ms hard wait for the printer read-back reply, ② trailing FF (Epson NAKs for seconds while feeding), ③ closing the connection.
+//  Chained together these could block task() for several seconds, while task() is also responsible for :9100
+//  accept and data reading. The result was "after one job, the next takes a long time to get in".
 //
-//  阶段：FIN_PUMP(搬回读应答) → FIN_TAIL(按机型补 FF) → FIN_SHUT_WR(发 FIN) → FIN_CLOSE(释放 fd)
-//  每轮 task() 只推进一步，中间照常 accept 新连接、读数据。
+//  Stages: FIN_PUMP(pump read-back reply) -> FIN_TAIL(FF per model) -> FIN_SHUT_WR(send FIN) -> FIN_CLOSE(release fd)
+//  Each task() round advances only one step; new connections are accepted and data read as usual in between.
 //
-//  v2.6.3 的关键改动：最后一定要**显式发 FIN**。Windows 打印后台判断
-//  "这份作业打印完了"靠的就是读到对端的 FIN；只 lwip_close 的话客户端
-//  收不到（实测固件 0.57 秒就记账完成，客户端 45~90 秒仍在等），
-//  Spooler 就一直把这份作业挂在"打印中"，后面的任务全部堆在队列里。
+//  Key change of v2.6.3: always **explicitly send FIN** at the end. The Windows spooler decides
+//  "this job has finished printing" precisely by reading the peer's FIN; with only lwip_close the client
+//  never gets it (observed: firmware accounted in 0.57 s, client still waiting after 45~90 s),
+//  so the Spooler keeps the job "Printing" and all later jobs pile up in the queue.
 //
-//  注意：状态机运行期间 _currentJob.active 已经是 false，所以超时判定不会
-//  误伤它；但通道仍被占用（_client 还连着），新连接会被拒绝 —— 这是有意的，
-//  同一时刻只允许一份作业，避免两个数据流交错打乱打印机状态机。
+//  Note: while the state machine runs _currentJob.active is already false, so the timeout checks will not
+//  hit it by mistake; but the channel is still occupied (_client still connected) and new connections are refused -- intentionally,
+//  only one job at a time, so two data streams cannot interleave and confuse the printer's state machine.
 // ---------------------------------------------------------------
 void PrintServer::_startFinish(bool needFf) {
   _finNeedFf  = needFf;
@@ -686,10 +686,10 @@ void PrintServer::_runFinish() {
 
   switch (_finStage) {
     case FIN_PUMP: {
-      // 把打印机的收尾应答（"作业结束"/缺纸告警）回写给客户端，
-      // 否则 Windows 的"双向支持"永远拿不到最后一段回应。
-      // 老代码死等 300ms；这里改成"搬空后静默 300ms 就走"，每轮最多搬 8 次。
-      // 另加 2 秒硬上限：打印机若一直吐数据，不能把收尾卡在这里。
+      // Write the printer's finish reply ("job end" / out-of-paper alerts) back to the client,
+      // otherwise Windows "bidirectional support" never gets the last response.
+      // Old code hard-waited 300ms; now it is "leave after 300ms of quiet once drained", at most 8 transfers per round.
+      // Plus a 2 s hard cap: if the printer keeps emitting data, finishing must not get stuck here.
       size_t moved = _pumpBackToClient();
       if (moved > 0 && elapsed < 2000) _finStartMs = millis();
       else if (elapsed >= 300) {
@@ -700,12 +700,12 @@ void PrintServer::_runFinish() {
     }
 
     case FIN_TAIL: {
-      // 补不补 FF 由机型库策略决定（TAIL_NONE 的 PCLm/PJL 系补了反而卡死，
-      // 见 printer_db.cpp 里 03F0:622A 的注释）。这里只执行决策结果。
+      // Whether to add FF is decided by the model DB policy (for TAIL_NONE PCLm/PJL families adding it actually hangs them,
+      // see the 03F0:622A comment in printer_db.cpp). Only the decision result is executed here.
       if (_finNeedFf) {
         static const uint8_t ff = 0x0C;
-        // 短超时：FF 是控制性写入，走纸慢时打印机可能 NAK 数秒，但绝不能
-        // 为此把 task() 堵住 30 秒 —— 那会让 :9100 停摆（v2.6.1 的教训）。
+        // Short timeout: FF is a control write; with slow paper feed the printer may NAK for seconds, but we must never
+        // block task() for 30 s because of it -- that would stall :9100 (the lesson of v2.6.1).
         _printer.sendData(&ff, 1, CTRL_WRITE_TIMEOUT_MS);
         Serial.println("[Print] Resending form feed (job did not finish itself / printer DB requires it)");
       }
@@ -715,12 +715,12 @@ void PrintServer::_runFinish() {
     }
 
     case FIN_SHUT_WR: {
-      // 核心（v2.6.3）：主动 shutdown(SHUT_WR) 发 FIN。
-      // 对端读到 EOF 就知道"这份作业结束了"，Windows 打印后台据此结束该作业、
-      // 立刻提交队列里的下一份 —— 不再挂在 TCP 超时上（实测 60~90 秒）。
-      // 之前只调 _client.stop()（lwip_close）收不到 FIN：lwIP 在已经收到对端
-      // FIN 的半关闭连接上直接释放，或在发送队列还有数据时 abort 成 RST，
-      // 客户端两种情况都读不到"作业结束"。
+      // Core (v2.6.3): actively shutdown(SHUT_WR) to send FIN.
+      // When the peer reads EOF it knows "this job is over"; the Windows spooler then ends the job and
+      // immediately submits the next one in the queue -- no longer hanging on TCP timeout (observed 60~90 s).
+      // Previously only _client.stop() (lwip_close) was called and no FIN arrived: lwIP, on a half-closed connection that had already received the peer's
+      // FIN, released it directly, or aborted with RST while the send queue still had data,
+      // and in both cases the client never read "job end".
       _closeClient();
       _finStartMs = millis();
       _finStage   = FIN_CLOSE;
@@ -728,8 +728,8 @@ void PrintServer::_runFinish() {
     }
 
     case FIN_CLOSE: {
-      // 等 FIN 真正发出去（FIN_RELEASE_MS），同时给客户端把最后的回读取走。
-      // 到期后由 task() 开头的 _releaseClientIfDue() 统一 stop() 释放 fd。
+      // Wait until FIN is actually sent (FIN_RELEASE_MS), also letting the client collect the last read-back.
+      // When due, _releaseClientIfDue() at the start of task() stop()s and releases the fd uniformly.
       _pumpBackToClient();
       if (elapsed >= FIN_RELEASE_MS + 150) {
         _releaseClientIfDue();
@@ -746,24 +746,24 @@ void PrintServer::_runFinish() {
 }
 
 // ---------------------------------------------------------------
-//  优雅关闭连接（v2.6.3）
+//  Graceful connection close (v2.6.3)
 //
-//  必须分两步：先 shutdown(SHUT_WR) 发 FIN，隔 FIN_RELEASE_MS 再 stop() 释放 fd。
-//  一次性 stop() 是不行的 —— lwIP 在发送队列里还有东西没刷出去时直接 abort，
-//  发出去的是 RST 而不是 FIN，客户端照样读不到"作业结束"。
+//  Must be done in two steps: first shutdown(SHUT_WR) to send FIN, then stop() after FIN_RELEASE_MS to release the fd.
+//  A single stop() does not work -- lwIP aborts directly while the send queue still has unflushed data,
+//  sending RST instead of FIN, so the client still never reads "job end".
 //
-//  对端已经先断开（fd 已失效）时，直接释放。
+//  If the peer already disconnected first (fd invalid), release directly.
 // ---------------------------------------------------------------
 void PrintServer::_closeClient() {
   int fd = _clientFd();
   if (fd < 0) { _closeSentMs = 0; return; }
   if (_closeSentMs == 0) {
-    lwip_shutdown(fd, SHUT_WR);       // 发 FIN
+    lwip_shutdown(fd, SHUT_WR);       // send FIN
     Serial.printf("[Print] FIN sent (fd=%d), releasing in %lums\n", fd,
                   (unsigned long)FIN_RELEASE_MS);
     _closeSentMs = millis();
   }
-  // 延后释放：紧跟着 stop() 会让 lwIP 在 FIN 还没刷出去时 abort 成 RST
+  // Deferred release: an immediate stop() would make lwIP abort with RST before FIN is flushed
 }
 
 void PrintServer::_releaseClientIfDue() {
@@ -779,9 +779,9 @@ bool PrintServer::printTestPage() {
     return false;
   }
 
-  // 主机型（PCLm / PCL3GUI / GDI）只认官方驱动产生的页面描述流。
-  // 纯文本测试页发过去它既不渲染也不结束作业 —— 面板永久卡在"正在打印"，
-  // 后面所有作业都进不来，只能人工断电。所以这类机器直接拒绝，一个字节都不发。
+  // Host-based models (PCLm / PCL3GUI / GDI) only accept page description streams generated by the official driver.
+  // A plain-text test page is neither rendered nor ends the job -- the panel stays stuck at "Printing" forever,
+  // all later jobs cannot get in, and only a manual power cycle helps. So refuse these devices outright, sending not a single byte.
   if (!_printer.textTestPageSupported()) {
     snprintf(_lastJob, sizeof(_lastJob),
              "Refused: this is a host-based printer and does not accept plain-text test pages (print from a computer to verify the link)");
@@ -793,7 +793,7 @@ bool PrintServer::printTestPage() {
 
   String body;
 #if TESTPAGE_PREPEND_ESC_RESET
-  body += "\x1B" "@";   // ESC @ —— ESC/P 打印机初始化
+  body += "\x1B" "@";   // ESC @ -- ESC/P printer initialize
 #endif
   body += "\r\n";
   body += "     ESP32-S3 WiFi Print Server\r\n";
@@ -807,7 +807,7 @@ bool PrintServer::printTestPage() {
   body += "  Device ID  : " + (pi.deviceId.length() ? pi.deviceId : String("(none)")) + "\r\n";
   body += "\r\n  If you can read this text, the whole print path works.\r\n";
   body += "\r\n\r\n\r\n";
-  body += "\x0C";   // 走纸换页
+  body += "\x0C";   // form feed
 
   int sent = _printer.sendData((const uint8_t*)body.c_str(), body.length());
   if (sent > 0) {

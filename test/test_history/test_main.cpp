@@ -1,6 +1,7 @@
 // Runs on the PC (pio test -e native) or on the board (pio test -e usb)
 #include <unity.h>
 #include "../../src/job_history.h"
+#include "../../src/status_led.h"
 
 void setUp() {}
 void tearDown() {}
@@ -17,8 +18,26 @@ void test_ring_wraps_newest_first() {
   TEST_ASSERT_EQUAL(3, h.at(2).bytes);
 }
 
+void test_led_patterns() {
+  TEST_ASSERT_TRUE(ledPatOn(PAT_BEACON5, 0));
+  TEST_ASSERT_TRUE(ledPatOn(PAT_BEACON5, 79));
+  TEST_ASSERT_FALSE(ledPatOn(PAT_BEACON5, 80));
+  TEST_ASSERT_FALSE(ledPatOn(PAT_BEACON5, 2500));
+  TEST_ASSERT_TRUE(ledPatOn(PAT_BEACON5, 5000));
+  TEST_ASSERT_TRUE(ledPatOn(PAT_DOUBLE3, 0));
+  TEST_ASSERT_FALSE(ledPatOn(PAT_DOUBLE3, 100));
+  TEST_ASSERT_TRUE(ledPatOn(PAT_DOUBLE3, 200));
+  TEST_ASSERT_FALSE(ledPatOn(PAT_DOUBLE3, 300));
+  TEST_ASSERT_TRUE(ledPatOn(PAT_DOUBLE3, 3000));
+  TEST_ASSERT_TRUE(ledPatOn(PAT_LONG1, 500));
+  TEST_ASSERT_FALSE(ledPatOn(PAT_LONG1, 1500));
+  TEST_ASSERT_TRUE(ledPatOn(PAT_STEADY, 12345));
+  TEST_ASSERT_FALSE(ledPatOn(PAT_OFF, 0));
+}
+
 void test_server_name() {
   TEST_ASSERT_TRUE(validServerName("printserver"));
+  TEST_ASSERT_TRUE(validServerName("printer-cab92c"));   // default = lowercase AP SSID
   TEST_ASSERT_TRUE(validServerName("office-printer-2"));
   TEST_ASSERT_TRUE(validServerName("a"));
   TEST_ASSERT_FALSE(validServerName(""));
@@ -33,6 +52,7 @@ static int runAll() {
   UNITY_BEGIN();
   RUN_TEST(test_ring_wraps_newest_first);
   RUN_TEST(test_server_name);
+  RUN_TEST(test_led_patterns);
   return UNITY_END();
 }
 
