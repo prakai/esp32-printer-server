@@ -41,6 +41,20 @@ String Auth::_hashPassword(const String& plain) const {
   return h;
 }
 
+// Unsalted SHA-256 hex, the form ArduinoOTA::setPasswordHash() expects (espota protocol, not our choice).
+void Auth::_setOtaHash(const String& plain) {
+  uint8_t out[32];
+  mbedtls_sha256((const unsigned char*)plain.c_str(), plain.length(), out, 0);
+  String h;
+  toHex(out, 32, h);
+  if (h == _otaHash) return;
+  _otaHash = h;
+  Preferences p;
+  p.begin(NVS_NAMESPACE, false);
+  p.putString(NVS_KEY_ADM_OTA, _otaHash);
+  p.end();
+}
+
 // ---------------------------------------------------------------
 void Auth::begin() {
   memset(_sessions, 0, sizeof(_sessions));
@@ -68,6 +82,7 @@ void Auth::_loadOrCreate() {
   _saltHex    = p.getString(NVS_KEY_ADM_SALT, "");
   _hashHex    = p.getString(NVS_KEY_ADM_HASH, "");
   _customPass = p.getUInt(NVS_KEY_ADM_SET, 0) != 0;
+  _otaHash    = p.getString(NVS_KEY_ADM_OTA, "");
   p.end();
 
   if (_user.length() == 0) _user = AUTH_DEFAULT_USER;
@@ -216,6 +231,8 @@ bool Auth::login(const String& username, const String& password,
   for (size_t i = 0; i < n; i++) diff |= (unsigned)((uint8_t)h[i] ^ (uint8_t)_hashHex[i]);
   if (diff != 0) { _registerFail(errOut); return false; }
 
+  if (_customPass) _setOtaHash(password);   // migrates boards that predate the OTA hash
+
   // Success: reset failure count
   _failCount      = 0;
   _lockUntilMs    = 0;
@@ -252,6 +269,7 @@ bool Auth::changePassword(const String& oldPass, const String& newPass, String& 
   _hashHex    = _hashPassword(newPass);
   _customPass = true;
   _save();
+  _setOtaHash(newPass);
 
   // Kick all sessions after a password change: if an old session leaked, it becomes invalid immediately
   _dropAllSessions();
@@ -266,6 +284,8 @@ bool Auth::clearPassword() {
   _hashHex     = _hashPassword(AUTH_DEFAULT_PASS);
   _customPass  = false;
   _save();
+  _otaHash     = "";
+  { Preferences p; p.begin(NVS_NAMESPACE, false); p.remove(NVS_KEY_ADM_OTA); p.end(); }
   _dropAllSessions();
   _failCount      = 0;
   _lockUntilMs    = 0;

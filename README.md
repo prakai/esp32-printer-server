@@ -11,21 +11,26 @@ original Chinese docs with deep troubleshooting notes: [README.zh-CN.md](README.
 - English web UI and logs
 - **Server name** (System tab): used for `<name>.local`, DHCP hostname, mDNS/AirPrint name, OTA hostname.
   Default = the hotspot SSID in lowercase, e.g. `printer-cab92c.local`
-- **Feature switches** (System tab, saved in NVS, applied on reboot): mDNS, Wi-Fi setup from web, OTA, IPP :631,
-  USB/IP :3240, job history, status LED. The admin page and setup hotspot can't be disabled (no lock-out).
-- **Job history**: last 20 jobs on the Overview tab (RAM only)
+- **Feature switches** (System tab, saved in NVS, applied on reboot): mDNS, IPP :631, USB/IP :3240, job history.
+  Always on: admin page, setup hotspot, Wi-Fi setup from the page, OTA, status LED.
+- **Job history**: last 5 jobs on the Overview tab (RAM only)
 - **Help tab**: addresses for both the Wi-Fi network (client IP) and the setup hotspot (AP IP), plus Windows/Linux steps
 - **Static IP** (Network tab): DHCP or a fixed IPv4/mask/gateway/DNS for the Wi-Fi client link, applied on restart.
-  Locked out by a wrong address? Short-press BOOT, join the hotspot, open `http://192.168.4.1` and switch back to DHCP.
-- **OTA**: upload `.bin` from the page, or **update from an `https://` URL** (certificate checked against the built-in CA bundle)
+  Locked out by a wrong address? Short-press BOOT, join the hotspot, open `http://192.168.8.1` and switch back to DHCP.
+- **OTA**: upload `.bin` from the page, or update from an `http://` / `https://` URL (HTTPS certificate checked against the
+  built-in CA bundle; HTTP is unverified, use it only on a trusted LAN). Needs a changed admin password.
+  espota (`pio run -e ota -t upload`) uses the **admin password**: set `$env:PRINTER_ADMIN_PASS` first. It stays locked
+  until the admin password is changed and, on boards upgraded from older firmware, until you log in once.
 
 ## Setup hotspot (Printer-XXXXXX)
+Address **192.168.8.1/24** (DHCP for phones/PCs). If your router's LAN is also 192.168.8.x (common on GL.iNet and
+Huawei 4G/5G routers), change `AP_IP` in `src/config.h`, or the two subnets collide.
 Opens: (1) at boot when no Wi-Fi is saved, (2) after **5 failed connection attempts** (15 s each, ~75 s) – the device
 keeps retrying and closes it when the router is back, (3) on a **short press of BOOT** – closes after 10 min with no
 client. Holding BOOT for 10 s still clears the admin password instead.
 
 ## Status LED (WS2812 on GPIO48)
-Top row wins. Turn it off on the System page.
+Top row wins. Always on.
 
 | State | Color | Timing |
 |---|---|---|
@@ -54,7 +59,7 @@ while the firmware runs (it is the printer's USB host); it only appears as 303A:
 
 ## First use
 1. Join hotspot **Printer-XXXXXX** (XXXXXX = last 3 bytes of the board's Wi-Fi MAC, also printed on the serial log;
-   password `12345678`, changeable on the System page), open `http://192.168.4.1`, log in `admin`/`admin`.
+   password `12345678`, changeable on the System page), open `http://192.168.8.1`, log in `admin`/`admin`.
 2. Network → scan → connect to your Wi-Fi. Then System → change the admin password.
 3. The **Help** tab shows the exact addresses. Windows: add a TCP/IP printer → `<name>.local` or the IP → Raw, port 9100, untick SNMP → install the printer's driver.
    Linux: `lpadmin -p office -E -v socket://<ip>:9100 -m <driver>`.

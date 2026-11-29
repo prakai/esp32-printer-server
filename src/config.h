@@ -31,6 +31,8 @@
 // SSID = AP_SSID_PREFIX + last 3 bytes of the Wi-Fi STA MAC, e.g. "Printer-A1B2C3"
 #define AP_SSID_PREFIX "Printer-"
 #define AP_PASSWORD   "12345678"   // default; changeable on the System page (8-63 chars)
+#define AP_IP         192, 168, 8, 1        // setup hotspot address (also gateway/DNS for its clients)
+#define AP_MASK       255, 255, 255, 0
 // When the setup AP opens:
 //   1) no saved Wi-Fi -> at boot, 2) WIFI_AP_AFTER_FAILS failed attempts in a row, 3) short BOOT press
 #define WIFI_AP_AFTER_FAILS       5
@@ -166,7 +168,6 @@
 
 // --- OTA ---
 #define OTA_HOSTNAME  "printserver"
-#define OTA_PASSWORD  ""     // Empty = no password; once set, both Arduino IDE and web OTA require it
 #define OTA_PORT      3232
 
 // --- Watchdog ---
@@ -211,6 +212,7 @@
 #define NVS_KEY_IP_GW     "ip_gw"
 #define NVS_KEY_IP_DNS1   "ip_dns1"
 #define NVS_KEY_IP_DNS2   "ip_dns2"
+#define NVS_KEY_ADM_OTA   "adm_ota"   // unsalted SHA-256 of the admin password, for espota (ArduinoOTA)
 #define NVS_KEY_ADM_SET   "adm_set"   // 1 = user has changed the password (no longer factory default)
 
 // ============================================================

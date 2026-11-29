@@ -17,6 +17,7 @@ public:
   WebUI(WiFiManager& wifi, UsbPrinter& printer, PrintServer& printSvr);
 
   void begin();
+  String otaHash() const { return _auth.otaHash(); }   // espota password hash ("" = locked)
   void task();
 
 private:
@@ -58,7 +59,6 @@ private:
   void _handleOtaUrl();     // download firmware from an https:// URL
   void _handleSettings();   // server name + feature switches
   void _handleNetwork();    // DHCP / static IPv4 for the client link
-  bool _wifiWebAllowed();
   void _handleDebug();      // Read RTC crash log
   void _handleNotFound();
 

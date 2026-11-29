@@ -30,6 +30,9 @@ public:
   bool validate(const String& token);          // On hit, also refreshes the last-active time
   bool changePassword(const String& oldPass, const String& newPass, String& errOut);
   bool clearPassword();                        // Restore factory default (triggered by long-pressing BOOT)
+  // espota password = admin password: SHA-256 hex of it, "" while factory default or not yet known
+  // (boards upgraded from older firmware learn it at the next successful login).
+  String otaHash() const { return _customPass ? _otaHash : String(); }
 
   uint32_t      activeSessions() const { return _activeSessions; }
   uint32_t      failCount() const { return _failCount; }
@@ -40,6 +43,7 @@ private:
   String  _user;
   String  _saltHex;
   String  _hashHex;
+  String  _otaHash;
   bool    _customPass;
 
   struct Session {
@@ -60,6 +64,7 @@ private:
   void   _loadOrCreate();
   void   _save();
   String _hashPassword(const String& plain) const;
+  void   _setOtaHash(const String& plain);
   String _issueToken();
   void   _registerFail(String& errOut);
   void   _dropAllSessions();

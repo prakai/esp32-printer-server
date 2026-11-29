@@ -66,6 +66,7 @@ void WiFiManager::begin() {
 void WiFiManager::_openSoftAp() {
   WiFi.mode(WIFI_AP_STA);
   WiFi.softAP(_apSsid.c_str(), _apPass.c_str());
+  WiFi.softAPConfig(IPAddress(AP_IP), IPAddress(AP_IP), IPAddress(AP_MASK));
   _applyStationTuning();
 }
 
@@ -212,7 +213,7 @@ void WiFiManager::task() {
         } else if (_failStreak < WIFI_DRIVER_RESET_AFTER || _fallbackAp) {
           // Level 2: full re-association (redo auth / assoc / DHCP)
           // Skip level 3 while the fallback hotspot is on: WiFi.mode(WIFI_OFF) shuts the hotspot down too,
-          // and after reopening the phone has to reconnect as well (issue #1: 192.168.4.1 unpingable when switching WiFi).
+          // and after reopening the phone has to reconnect as well (issue #1: AP address unpingable when switching WiFi).
           Serial.printf("[WiFi] Offline %lus -> re-associating (#%u)\n",
                         down / 1000, (unsigned)_reconnectCount);
           WiFi.disconnect(false);
@@ -225,7 +226,7 @@ void WiFiManager::task() {
           // Note: WiFi.mode(WIFI_OFF) also stops the softAP. If the fallback AP
           // is on (user is connected to it changing WiFi), it must be reopened right after the reset, otherwise the device
           // goes fully dark and can only be rebooted/reflashed - this is one root cause of "crash after clicking Scan when switching WiFi,
-          // 192.168.4.1 unpingable": fallback AP opens after 180s offline,
+          // AP address unpingable": fallback AP opens after 180s offline,
           // gets killed by this reset at ~375s, and _fallbackAp stays true so it never reopens.
           bool hadFallbackAp = _fallbackAp || _manualAp;
           WiFi.mode(WIFI_OFF);
@@ -293,7 +294,7 @@ void WiFiManager::task() {
 //  Scanning (rewritten in v2.9.7)
 //  v2.9.6 problem: the frontend polled /api/wifi/scan every second, and each request, right after the previous
 //  scan finished, restarted the scan and cleared the cache to [] - the frontend never got results, and the radio kept
-//  hopping channels, kicking phones off the hotspot; symptom: "always scanning, 192.168.4.1 unpingable".
+//  hopping channels, kicking phones off the hotspot; symptom: "always scanning, AP address unpingable".
 //  Now: only start=1 requests a scan; polling only reads results; seq detects new results.
 // ---------------------------------------------------------------
 void WiFiManager::_scanTask() {
@@ -509,6 +510,7 @@ void WiFiManager::_saveCredentials() {
 void WiFiManager::_startAP() {
   WiFi.mode(WIFI_AP_STA);
   WiFi.softAP(_apSsid.c_str(), _apPass.c_str());
+  WiFi.softAPConfig(IPAddress(AP_IP), IPAddress(AP_IP), IPAddress(AP_MASK));
   _mode = WSTATE_AP_SETUP;
 
   Serial.printf("[WiFi] AP mode started\n");

@@ -37,6 +37,7 @@
 #include "features.h"
 #include "ipp_server.h"
 #include "print_server.h"
+#include "build_info.h"
 #include "status_led.h"
 #include "usb_printer.h"
 #include "usbip_server.h"
@@ -200,22 +201,40 @@ void setupMDNS()
 }
 
 // --- OTA ---
+// espota password = admin password (hash from Auth). Factory default / not yet known -> a random
+// hash, i.e. espota locked, like the web upload which also refuses the default password.
+void applyOtaPassword()
+{
+    static String applied;
+    static String lockHash;
+    String h = webUI.otaHash();
+    if (h.isEmpty()) {
+        if (lockHash.isEmpty())
+            for (int i = 0; i < 8; i++) lockHash += String(esp_random(), HEX) + "00000000";
+        h = lockHash.substring(0, 64);
+    }
+    if (h == applied)
+        return;
+    ArduinoOTA.setPasswordHash(h.c_str());
+    applied = h;
+    Serial.println(h == lockHash.substring(0, 64)
+                       ? "[OTA] espota locked: set an admin password and log in once to enable it"
+                       : "[OTA] espota password = admin password");
+}
+
 void setupOTA()
 {
-    if (otaStarted || !g_feat.ota)
+    if (otaStarted)
         return;
 
     ArduinoOTA.setHostname(wifiMgr.getHostname().c_str());
     ArduinoOTA.setPort(OTA_PORT);
 
-    if (strlen(OTA_PASSWORD) > 0) {
-        ArduinoOTA.setPassword(OTA_PASSWORD);
-    }
+    applyOtaPassword();
 
     ArduinoOTA.onStart([]() {
         String type = (ArduinoOTA.getCommand() == U_FLASH) ? "firmware" : "filesystem";
-        if (g_feat.led)
-            ledSet(LED_WHITE);  // loop() is blocked until the update ends
+        ledSet(LED_WHITE);  // loop() is blocked until the update ends
         Serial.printf("[OTA] Update started: %s\n", type.c_str());
     });
 
@@ -247,9 +266,6 @@ void setupOTA()
     ArduinoOTA.begin();
     otaStarted = true;
     Serial.printf("[OTA] Enabled, port %d, hostname %s\n", OTA_PORT, wifiMgr.getHostname().c_str());
-    if (strlen(OTA_PASSWORD) == 0) {
-        Serial.println("[OTA] WARNING: no password set, anyone on the LAN can flash the firmware");
-    }
 }
 
 // ============================================================
@@ -289,7 +305,7 @@ void setup()
     Serial.println("-------------------------------------------------------");
     Serial.printf("  USB Network Printer Server v%s\n", FW_VERSION);
     Serial.println("  ESP32-S3 USB host print server (RAW / IPP / USB-IP)");
-    Serial.println("  Build " __DATE__ " " __TIME__);
+    Serial.printf("  Build %s\n", buildStamp());
     Serial.println("  Prakai Nadee - CPE, RMUTI, Thailand");
     Serial.println("  based on LoveLH/ESP32-S3-USB-PrintServer (MIT)");
     Serial.println("-------------------------------------------------------");
@@ -409,8 +425,11 @@ void loop()
     // Print service is now its own task; printing may block, so it must never go back into loop()
     webUI.task();
 
-    if (otaStarted)
+    if (otaStarted) {
+        static unsigned long lastPw = 0;
+        if (millis() - lastPw > 1000) { lastPw = millis(); applyOtaPassword(); }   // follows password changes
         ArduinoOTA.handle();
+    }
 
     // After WiFi reconnects, mDNS and the :9100 listener sometimes break too - rebuild them once.
     // Typical symptom: "the board pings fine, but the printer on the PC shows offline / won't send".
@@ -426,7 +445,7 @@ void loop()
         }
     }
 
-    ledTick(g_feat.led, g_otaBusy, (int)usbPrinter.getState(), wifiMgr.isConnected(),
+    ledTick(g_otaBusy, (int)usbPrinter.getState(), wifiMgr.isConnected(),
             printSvr.getCurrentJob().active);
 
     // Diagnostic heartbeat: print status every 3 seconds (confirms firmware is alive, no crash reboot)

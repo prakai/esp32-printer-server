@@ -34,10 +34,10 @@ inline int32_t& ledLast() { static int32_t v = -1; return v; }   // packed RGB l
 inline void ledSet(LedColor c) { ledLast() = -1; rgbLedWrite(LED_PIN, c.r, c.g, c.b); }
 
 // Call from loop(). printerState: PrinterState value (0 disconnected, 1 init, 2 ready, 3 busy, 4 error).
-inline void ledTick(bool enabled, bool ota, int printerState, bool netOnline, bool printing) {
+inline void ledTick(bool ota, int printerState, bool netOnline, bool printing) {
   LedColor c = {0, 0, 0};
   LedPat p = PAT_OFF;
-  if (enabled) {
+  {
     if (ota)                    { c = LED_WHITE;  p = PAT_STEADY; }
     else if (printerState == 4) { c = LED_RED;    p = PAT_STEADY; }
     else if (printerState < 2)  { c = LED_RED;    p = PAT_BEACON5; }

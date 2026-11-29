@@ -79,7 +79,7 @@ public:
   void endExternalJob(bool success, size_t bytes);
   bool externalJobActive() const { return _extJobActive; }
 
-  static const size_t HISTORY_LEN = 20;
+  static const size_t HISTORY_LEN = 5;
   // Copies up to `max` records (newest first) under a lock; returns how many.
   size_t getHistory(JobRecord* out, size_t max);
 

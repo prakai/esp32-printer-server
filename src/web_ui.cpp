@@ -1,4 +1,5 @@
 #include "web_ui.h"
+#include "build_info.h"
 #include "crashlog.h"
 #include "esp_task_wdt.h"
 #include "features.h"
@@ -34,7 +35,7 @@ static bool s_usbTaskSuspended = false;
 static void otaSuspendPrintTask() {
   // ① Notify the print task: pause work + unsubscribe from the WDT (don't suspend it!)
   g_otaBusy = true;
-  if (g_feat.led) ledSet(LED_WHITE);   // HTTPS OTA blocks loop(), so ledTick can't do it
+  ledSet(LED_WHITE);   // HTTPS OTA blocks loop(), so ledTick can't do it
 
   // ② Suspend the USB Host task (it isn't subscribed to the WDT, so suspending is safe) -> our USB task doesn't touch the USB controller.
   //
@@ -276,7 +277,8 @@ void WebUI::_handleAuthState() {
   j += "\"sessions\":" + String(_auth.activeSessions()) + ",";
   j += "\"locked\":" + String(_auth.isLockedOut() ? "true" : "false") + ",";
   j += "\"lockMs\":" + String(_auth.lockoutRemainingMs()) + ",";
-  j += "\"failCount\":" + String(_auth.failCount());
+  j += "\"failCount\":" + String(_auth.failCount()) + ",";
+  j += "\"apSsid\":\"" + _jsonEscape(_wifi.getApSsid()) + "\"";   // public anyway (broadcast SSID); used for the tab title
   j += "}";
   _server.send(200, "application/json; charset=utf-8", j);
 }
@@ -487,17 +489,15 @@ void WebUI::_handleStatus() {
   j += "\"uptime\":" + String(millis() / 1000) + ",";
   j += "\"freeHeap\":" + String(ESP.getFreeHeap()) + ",";
   j += "\"freePsram\":" + String(ESP.getFreePsram()) + ",";
-  j += "\"fw\":\"" + String(FW_VERSION) + "\"},";
+  j += "\"fw\":\"" FW_VERSION "\",";
+  j += "\"build\":\"" + String(buildStamp()) + "\"},";
 
   j += "\"name\":\"" + _jsonEscape(_wifi.getHostname()) + "\",";
   j += "\"features\":{";
   j += "\"mdns\":" + String(g_feat.mdns ? "true" : "false") + ",";
-  j += "\"wifiweb\":" + String(g_feat.wifiweb ? "true" : "false") + ",";
-  j += "\"ota\":" + String(g_feat.ota ? "true" : "false") + ",";
   j += "\"ipp\":" + String(g_feat.ipp ? "true" : "false") + ",";
   j += "\"usbip\":" + String(g_feat.usbip ? "true" : "false") + ",";
-  j += "\"history\":" + String(g_feat.history ? "true" : "false") + ",";
-  j += "\"led\":" + String(g_feat.led ? "true" : "false") + "},";
+  j += "\"history\":" + String(g_feat.history ? "true" : "false") + "},";
 
   // newest first: [endUptimeS, client, proto, bytes, durationMs, ok]
   j += "\"history\":[";
@@ -527,7 +527,6 @@ void WebUI::_handleStatus() {
 void WebUI::_handleWifiScan() {
   // Provisioning (factory default password) must also be able to scan, otherwise a new device can't be provisioned at all
   if (!_requireAuth(true)) return;
-  if (!_wifiWebAllowed()) return;
   bool start = _server.hasArg("start") && _server.arg("start") == "1";
   _server.send(200, "application/json; charset=utf-8", _wifi.scanNetworks(start));
 }
@@ -535,7 +534,6 @@ void WebUI::_handleWifiScan() {
 void WebUI::_handleWifiConnect() {
   // Provisioning is the most basic function, allowed even with the factory default password (otherwise a new device can never get online)
   if (!_requireAuth(true)) return;
-  if (!_wifiWebAllowed()) return;
   String ssid = _server.arg("ssid");
   String pass = _server.arg("password");
   if (ssid.length() == 0 || ssid.length() > 32 ||
@@ -591,14 +589,7 @@ static void sendFail(WebServer& s, int code, const String& err) {
   s.send(code, "application/json; charset=utf-8", "{\"success\":false,\"error\":\"" + err + "\"}");
 }
 
-// Web Wi-Fi setup switch. Never blocks setup/fallback AP mode, or the user could be locked out.
-bool WebUI::_wifiWebAllowed() {
-  if (g_feat.wifiweb || _wifi.getMode() != WSTATE_STATION || _wifi.isFallbackAp()) return true;
-  sendFail(_server, 403, "Wi-Fi setup from the web is disabled in Settings");
-  return false;
-}
-
-// POST name=<server name>&mdns=1&wifiweb=1&ota=1&ipp=1&usbip=1&history=1&led=1 -> save to NVS + reboot
+// POST name=<server name>&mdns=1&ipp=1&usbip=1&history=1 -> save to NVS + reboot
 void WebUI::_handleSettings() {
   if (!_requireAuth()) return;
   String name = _server.arg("name");
@@ -615,12 +606,9 @@ void WebUI::_handleSettings() {
   }
   Features f;
   f.mdns    = _server.arg("mdns") == "1";
-  f.wifiweb = _server.arg("wifiweb") == "1";
-  f.ota     = _server.arg("ota") == "1";
   f.ipp     = _server.arg("ipp") == "1";
   f.usbip   = _server.arg("usbip") == "1";
   f.history = _server.arg("history") == "1";
-  f.led     = _server.arg("led") == "1";
   featuresSave(f);
   serverNameSave(name);
   if (apPass.length()) apPassSave(apPass);
@@ -663,15 +651,16 @@ void WebUI::_handleNetwork() {
   ESP.restart();
 }
 
-// POST url=https://... : device downloads the firmware itself and flashes it.
-// Certificate is checked against the built-in root-CA bundle (no setInsecure()).
+// POST url=http(s)://... : device downloads the firmware itself and flashes it.
+// HTTPS: certificate checked against the built-in root-CA bundle (no setInsecure()).
+// HTTP: no transport security (user's choice, for a trusted LAN).
 void WebUI::_handleOtaUrl() {
   if (!_requireAuth()) return;
-  if (!g_feat.ota) { sendFail(_server, 403, "OTA is disabled in Settings"); return; }
   String url = _server.arg("url");
   url.trim();
-  if (!url.startsWith("https://") || url.length() > 512) {
-    sendFail(_server, 400, "URL must start with https://");
+  bool tls = url.startsWith("https://");
+  if ((!tls && !url.startsWith("http://")) || url.length() > 512) {
+    sendFail(_server, 400, "URL must start with http:// or https://");
     return;
   }
   if (_printSvr.getCurrentJob().active) {
@@ -679,8 +668,10 @@ void WebUI::_handleOtaUrl() {
     return;
   }
 
-  NetworkClientSecure client;
-  client.setCACertBundle(x509_crt_bundle_start, x509_crt_bundle_end - x509_crt_bundle_start);
+  NetworkClientSecure secureClient;
+  NetworkClient plainClient;
+  if (tls) secureClient.setCACertBundle(x509_crt_bundle_start, x509_crt_bundle_end - x509_crt_bundle_start);
+  NetworkClient& client = tls ? static_cast<NetworkClient&>(secureClient) : plainClient;
   httpUpdate.rebootOnUpdate(false);
   httpUpdate.setFollowRedirects(HTTPC_FORCE_FOLLOW_REDIRECTS);   // e.g. GitHub release assets
   httpUpdate.onProgress([](int, int) { esp_task_wdt_reset(); }); // loop() is blocked meanwhile
@@ -712,6 +703,7 @@ static const char PAGE_HTML[] PROGMEM = R"rawliteral(
 <meta name="viewport" content="width=device-width,initial-scale=1,viewport-fit=cover">
 <meta name="theme-color" content="#0b1220">
 <title>USB Network Printer Server</title>
+<link rel="icon" type="image/svg+xml" href="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 64 64'%3E%3Crect width='64' height='64' rx='14' fill='%232f6ae0'/%3E%3Cg fill='none' stroke='%23fff' stroke-width='4.5' stroke-linecap='round'%3E%3Cpath d='M20 15a17 17 0 0 1 24 0'/%3E%3Cpath d='M25.5 21a9 9 0 0 1 13 0'/%3E%3C/g%3E%3Ccircle cx='32' cy='26' r='2.8' fill='%23fff'/%3E%3Crect x='9' y='31' width='46' height='17' rx='4' fill='%23fff'/%3E%3Crect x='18' y='41' width='28' height='15' rx='2' fill='%23fff' stroke='%232f6ae0' stroke-width='3'/%3E%3Ccircle cx='48' cy='37' r='2.2' fill='%232f6ae0'/%3E%3C/svg%3E">
 <style>
 :root{
   --bg:#0b1220;--card:#141c2e;--card2:#1b2537;--line:#26314a;--tx:#e6ecf7;--tx2:#93a2bd;--tx3:#68788f;
@@ -725,8 +717,7 @@ body{font-family:-apple-system,BlinkMacSystemFont,"Segoe UI","PingFang SC","Micr
 header.top{display:flex;align-items:center;justify-content:space-between;gap:12px;padding:14px 2px 12px}
 .brand{display:flex;align-items:center;gap:11px;flex:1;min-width:0}
 .brand>div{min-width:0}
-.ico{width:38px;height:38px;border-radius:10px;background:linear-gradient(135deg,var(--acc),#7c3aed);
-  display:flex;align-items:center;justify-content:center;font-size:19px;flex:none}
+.ico{width:38px;height:38px;flex:none}
 .brand .t{font-size:1.02rem;font-weight:650;letter-spacing:.3px;white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
 .brand .s{font-size:.74rem;color:var(--tx3);margin-top:1px;overflow:hidden;text-overflow:ellipsis}
 .chip{font-size:.72rem;color:var(--tx2);background:var(--card2);border:1px solid var(--line);
@@ -800,7 +791,7 @@ label.sw input{width:16px;height:16px;accent-color:var(--acc)}
 <div class="wrap">
   <header class="top">
     <div class="brand">
-      <div class="ico">&#x1F5A8;</div>
+      <svg class="ico" viewBox="0 0 64 64" aria-hidden="true"><rect width="64" height="64" rx="14" fill="#2f6ae0"/><g fill="none" stroke="#fff" stroke-width="4.5" stroke-linecap="round"><path d="M20 15a17 17 0 0 1 24 0"/><path d="M25.5 21a9 9 0 0 1 13 0"/></g><circle cx="32" cy="26" r="2.8" fill="#fff"/><rect x="9" y="31" width="46" height="17" rx="4" fill="#fff"/><rect x="18" y="41" width="28" height="15" rx="2" fill="#fff" stroke="#2f6ae0" stroke-width="3"/><circle cx="48" cy="37" r="2.2" fill="#2f6ae0"/></svg>
       <div>
         <div class="t" id="topName">USB Network Printer Server</div>
         <div class="s" id="topSub">Loading status…</div>
@@ -872,7 +863,7 @@ label.sw input{width:16px;height:16px;accent-color:var(--acc)}
       </div>
 
       <div class="card" id="hist-card">
-        <h2>Job history (last 20, cleared on reboot)</h2>
+        <h2>Job history (last 5, cleared on reboot)</h2>
         <div style="overflow-x:auto"><table class="h"><thead><tr><th>Ended</th><th>Client</th><th>Proto</th><th>Size</th><th>Time</th><th>Result</th></tr></thead>
         <tbody id="hist-body"><tr><td colspan="6">No jobs yet</td></tr></tbody></table></div>
       </div>
@@ -940,10 +931,10 @@ label.sw input{width:16px;height:16px;accent-color:var(--acc)}
 
       <div class="card" id="wifi-card">
         <h2>Connect to another Wi-Fi</h2>
-        <select id="w-sel"><option value="">-- Scan first --</option></select>
+        <select id="w-sel" onfocus="autoScan()" onmousedown="autoScan()"><option value="">-- Tap to scan --</option></select>
         <input type="password" id="w-pass" placeholder="Wi-Fi password" autocomplete="off">
         <div class="btns">
-          <button class="btn btn-sm" onclick="scanWifi()">Scan</button>
+          <button class="btn btn-sm" onclick="scanWifi()">Rescan</button>
           <button class="btn btn-primary btn-sm" onclick="connectWifi()">Connect</button>
         </div>
         <div class="hint">2.4 GHz only. The device gets a new IP after connecting.
@@ -963,12 +954,7 @@ label.sw input{width:16px;height:16px;accent-color:var(--acc)}
         <input type="text" id="ip-dns2" placeholder="DNS 2 (optional)" inputmode="decimal" autocomplete="off">
         <div class="btns"><button class="btn btn-primary btn-sm" onclick="saveIp()">Save &amp; restart</button></div>
         <div class="hint">Pick an address outside the router's DHCP range. If the device becomes unreachable,
-          briefly press <b>BOOT</b> and open <b>http://192.168.4.1</b> from the <b class="apssid">—</b> hotspot to switch back to DHCP.</div>
-      </div>
-      <div class="card box-none" id="wifi-off">
-        <h2>Connect to another Wi-Fi</h2>
-        <div class="hint" style="margin-top:0">Wi-Fi setup from the web is turned off (System → Server name &amp; features).
-          It is always available in the <b class="apssid">—</b> hotspot (short press on BOOT opens it).</div>
+          briefly press <b>BOOT</b> and open <b>http://192.168.8.1</b> from the <b class="apssid">—</b> hotspot to switch back to DHCP.</div>
       </div>
     </div>
   </div>
@@ -983,14 +969,11 @@ label.sw input{width:16px;height:16px;accent-color:var(--acc)}
           a-z, 0-9 and '-' only.</div>
         <input type="password" id="cfg-appass" placeholder="Setup AP password (8-63 chars, empty = keep)" maxlength="63" autocomplete="new-password">
         <label class="sw"><input type="checkbox" id="cfg-mdns"> mDNS / auto-discovery</label>
-        <label class="sw"><input type="checkbox" id="cfg-wifiweb"> Wi-Fi setup from this page</label>
-        <label class="sw"><input type="checkbox" id="cfg-ota"> Firmware update (OTA)</label>
         <label class="sw"><input type="checkbox" id="cfg-ipp"> IPP server (port 631)</label>
         <label class="sw"><input type="checkbox" id="cfg-usbip"> USB/IP server (port 3240, no password, Linux only)</label>
         <label class="sw"><input type="checkbox" id="cfg-history"> Job history</label>
-        <label class="sw"><input type="checkbox" id="cfg-led"> Status LED (WS2812 on GPIO48)</label>
         <div class="btns"><button class="btn btn-primary btn-sm" onclick="saveSettings()">Save &amp; restart</button></div>
-        <div class="hint">The admin page and the setup hotspot can't be turned off, so you can't lock yourself out.</div>
+        <div class="hint">The admin page, setup hotspot, Wi-Fi setup, firmware update and status LED are always on.</div>
       </div>
 
       <div class="card">
@@ -1004,30 +987,20 @@ label.sw input{width:16px;height:16px;accent-color:var(--acc)}
       </div>
 
       <div class="card" id="ota-card">
-        <h2>Firmware update (OTA)</h2>
+        <h2>Firmware update &amp; maintenance</h2>
         <input type="file" id="fw-file" accept=".bin">
-        <input type="password" id="fw-pw" placeholder="OTA password (leave empty if not set in config.h)">
         <div class="btns"><button class="btn btn-primary btn-sm" onclick="doOta()">Upload &amp; update</button></div>
         <div class="bar"><div class="fill" id="fw-bar"></div></div>
-        <div class="hint" id="fw-msg">Pick the PlatformIO build <code>.pio/build/usb/firmware.bin</code>; the device restarts after upload.</div>
+        <div class="hint" id="fw-msg"></div>
+        <input type="text" id="fw-url" placeholder="https://example.com/firmware.bin" autocomplete="off" style="margin-top:10px">
+        <div class="btns"><button class="btn btn-sm" onclick="otaUrl()">Update from URL</button></div>
+        <div class="hint" id="fw-url-msg">HTTPS is verified; use HTTP only on a trusted LAN. The device restarts after an update.</div>
         <div style="border-top:1px solid var(--line);margin-top:13px;padding-top:12px">
-          <input type="text" id="fw-url" placeholder="https://example.com/firmware.bin" autocomplete="off">
-          <div class="btns"><button class="btn btn-sm" onclick="otaUrl()">Update from URL</button></div>
-          <div class="hint" id="fw-url-msg">HTTPS only; the server certificate is checked. Takes up to a minute.</div>
-        </div>
-      </div>
-      <div class="card box-none" id="ota-off">
-        <h2>Firmware update (OTA)</h2>
-        <div class="hint" style="margin-top:0">OTA is turned off. Enable it in "Server name &amp; features", or flash over USB.</div>
-      </div>
-
-      <div class="card">
-        <h2>Maintenance</h2>
-        <div class="hint" style="margin-top:0">If printing misbehaves after a long uptime, try a restart first.
-          Factory reset clears Wi-Fi, the admin password, the server name, the AP password and feature switches.</div>
-        <div class="btns">
-          <button class="btn btn-sm" onclick="restart()">Restart device</button>
-          <button class="btn btn-danger btn-sm" onclick="factoryReset()">Factory reset</button>
+          <div class="btns" style="margin-top:0">
+            <button class="btn btn-sm" onclick="restart()">Restart device</button>
+            <button class="btn btn-danger btn-sm" onclick="factoryReset()">Factory reset</button>
+          </div>
+          <div class="hint">Restart fixes most glitches. Factory reset erases Wi-Fi, passwords, name and settings.</div>
         </div>
       </div>
     </div>
@@ -1090,6 +1063,12 @@ label.sw input{width:16px;height:16px;accent-color:var(--acc)}
       <div class="hint">The driver runs on each computer; the ESP32 only forwards the USB data unchanged, which is why it works
         with any page language (PCL / PostScript / ESC-P / PJL / host-based GDI). The steps above show the Wi-Fi network address
         (or the AP address when there is no Wi-Fi connection): <code>socket://<span class="ipv2">—</span>:9100</code></div>
+      <div class="hint"><b>Job sent but nothing prints, or it stays at "Printing" / "Error"?</b>
+        Turn off <b>bidirectional support</b>: Printer properties → <b>Ports</b> → untick <b>"Enable bidirectional support"</b> → OK.
+        With it on, some drivers (e.g. Canon PIXMA/MAXIFY) first ask the printer for ink/status over their own vendor network
+        protocol and wait for a reply before sending the job. This print server forwards print data for every brand but does not
+        speak those vendor protocols, so the driver keeps waiting. With it off, printing works normally; only the driver's
+        ink-level / status window stays empty.</div>
     </div>
   </div>
 
@@ -1197,11 +1176,16 @@ function changePwd(){
   });
 }
 
+// Tab title "USB Network Printer Server · CAB92C" (board ID = hotspot SSID suffix)
+function setTitle(apSsid){
+  document.title='USB Network Printer Server'+(apSsid?' · '+apSsid.split('-').pop().toUpperCase():'');
+}
 function pollAuth(){
   return fetch('/api/auth/state',{credentials:'same-origin'})
     .then(function(r){return r.json()})
     .then(function(a){
       AUTH=a;
+      setTitle(a.apSsid);
       if(!a.authRequired||a.authenticated){hideLogin();}else{needLogin();}
       show('needChange', a.authenticated && a.needChange);
     }).catch(function(){});
@@ -1213,7 +1197,7 @@ function fillSettings(d){
   if(cfgLoaded||!d.features) return;
   cfgLoaded=true;
   $('cfg-name').value=d.name||'';
-  ['mdns','wifiweb','ota','ipp','usbip','history','led'].forEach(function(k){$('cfg-'+k).checked=!!d.features[k]});
+  ['mdns','ipp','usbip','history'].forEach(function(k){$('cfg-'+k).checked=!!d.features[k]});
 }
 function saveSettings(){
   var n=$('cfg-name').value.trim().toLowerCase();
@@ -1222,7 +1206,7 @@ function saveSettings(){
   if(ap.length&&(ap.length<8||ap.length>63)){toast('AP password must be 8-63 characters','err');return}
   if(!confirm('Save settings and restart the device?')) return;
   var b='name='+encodeURIComponent(n)+'&appass='+encodeURIComponent(ap);
-  ['mdns','wifiweb','ota','ipp','usbip','history','led'].forEach(function(k){b+='&'+k+'='+($('cfg-'+k).checked?1:0)});
+  ['mdns','ipp','usbip','history'].forEach(function(k){b+='&'+k+'='+($('cfg-'+k).checked?1:0)});
   post('/api/settings',b).then(function(d){
     if(d.success){toast('Saved, restarting…','ok');setTimeout(function(){location.reload()},12000)}
     else if(!d.fail) toast(d.error||'Save failed','err');
@@ -1249,24 +1233,21 @@ function refresh(){
      return r.json();
    })
    .then(function(d){
-     var ip = d.wifi.staIp || d.wifi.apIp || '192.168.4.1';
+     var ip = d.wifi.staIp || d.wifi.apIp || '192.168.8.1';
      var name = d.name || d.wifi.host || '';
-     document.title = name + ' · USB Network Printer Server';
+     setTitle(d.wifi.apSsid);
      $('topSub').textContent = name + '.local  ·  ' + (d.printer.mdl||'Printer') + '  ·  ' + ip;
      helpAddr(d);
      $('topFw').textContent = 'v' + d.stats.fw;
      $('y-up').textContent = ups(d.stats.uptime);
      $('y-heap').textContent = (d.stats.freeHeap/1024).toFixed(0)+' KB';
      $('y-psram').textContent = (d.stats.freePsram/1024).toFixed(0)+' KB';
-     $('y-fw').textContent = d.stats.fw;
+     $('y-fw').textContent = d.stats.fw + ' ' + (d.stats.build||'');
 
      fillSettings(d);
      fillIp(d);
      hist(d);
      if(d.features){
-       show('ota-card',d.features.ota); show('ota-off',!d.features.ota);
-       var wOk=d.features.wifiweb||d.wifi.mode==='ap'||d.wifi.fallbackAp;
-       show('wifi-card',wOk); show('wifi-off',!wOk);
        $('w-mdns').textContent=d.features.mdns?(name+'.local'):'off';
      }
 
@@ -1377,12 +1358,18 @@ function refresh(){
 function esc(s){return String(s==null?'':s).replace(/[&<>"]/g,function(c){
   return {'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;'}[c]})}
 
+var wScanning=false,wScanAt=0;
+// Tapping the list scans when it has no results yet or they are over 60 s old.
+function autoScan(){ if(!wScanning && Date.now()-wScanAt>60000) scanWifi(); }
 function scanWifi(){
+  if(wScanning) return;
+  wScanning=true;
   var sel=$('w-sel');sel.innerHTML='<option value="">Scanning…</option>';
   var t0=Date.now(),seq0=-1,first=true;
   // Only the first request has start=1 (starts a scan); later ones just read results.
   // A changed seq means new results. The hotspot may drop briefly while scanning, so keep waiting on errors.
   function done(d){
+    wScanning=false;
     sel.innerHTML='<option value="">-- Choose a network --</option>';
     var n=(d&&d.list)||[];
     n.sort(function(a,b){return b.rssi-a.rssi});
@@ -1391,6 +1378,7 @@ function scanWifi(){
       o.value=x.ssid;o.textContent=x.ssid+'  ('+x.rssi+' dBm)'+(x.secure?'  secured':'');
       sel.appendChild(o);
     });
+    wScanAt=n.length?Date.now():0;
     if(!n.length) toast(d&&d.err?'Scan failed, please try again':'No networks found','err');
   }
   (function poll(){
@@ -1403,7 +1391,7 @@ function scanWifi(){
       if(Date.now()-t0<20000){setTimeout(poll,1000);return}
       done(d);
     }).catch(function(e){
-      if(e&&e.message==='401') return;
+      if(e&&e.message==='401'){wScanning=false;return}
       if(Date.now()-t0<20000){setTimeout(poll,1500)} else done(null);
     });
   })();
@@ -1479,12 +1467,7 @@ function prnReset(){post('/api/printer/reset','').then(function(d){
 function doOta(){
   var fi=$('fw-file');
   if(!fi.files||!fi.files[0]){msg('Choose a .bin firmware file first','#f87171');return}
-  var pw=$('fw-pw').value;
-  var fd=new FormData();
-  // OTA password goes in the multipart form, not the URL (keeps it out of history/logs).
-  // It must come before the firmware field: the server parses multipart in stream order
-  // and checks auth before writing the file.
-  if(pw)fd.append('pw',pw);
+  var fd=new FormData();   // auth = the logged-in session cookie
   fd.append('firmware',fi.files[0],fi.files[0].name);
   var x=new XMLHttpRequest();x.open('POST','/api/ota',true);x.withCredentials=true;
   x.upload.onprogress=function(e){if(e.lengthComputable){
@@ -1503,7 +1486,7 @@ function doOta(){
 function msg(t,c){var e=$('fw-msg');e.textContent=t;e.style.color=c}
 function otaUrl(){
   var u=$('fw-url').value.trim(),m=$('fw-url-msg');
-  if(u.indexOf('https://')!==0){m.textContent='URL must start with https://';m.style.color='#f87171';return}
+  if(!/^https?:\/\//.test(u)){m.textContent='URL must start with http:// or https://';m.style.color='#f87171';return}
   if(!confirm('Download and install firmware from this URL?')) return;
   m.textContent='Downloading and flashing, do not power off…';m.style.color='#93a2bd';
   post('/api/ota/url','url='+encodeURIComponent(u)).then(function(d){
@@ -1542,22 +1525,6 @@ void WebUI::_handleOtaUpload() {
       _otaError = "Not logged in, or the factory default password is still in use";
       Serial.println("[OTA] Rejected: not authorized");
       return;
-    }
-    if (!g_feat.ota) {
-      _otaRejected = true;
-      _otaError = "OTA is disabled in Settings";
-      return;
-    }
-
-    // 2) Optional separate OTA password configured in config.h. The pw form field comes before firmware,
-    // WebServer::arg() checks _postArgs, so it is already readable at FILE_START.
-    if (strlen(OTA_PASSWORD) > 0) {
-      if (_server.arg("pw") != String(OTA_PASSWORD)) {
-        _otaRejected = true;
-        _otaError = "Wrong OTA password";
-        Serial.println("[OTA] Rejected: wrong password");
-        return;
-      }
     }
 
     Serial.printf("[OTA] Writing: %s\n", up.filename.c_str());
