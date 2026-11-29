@@ -1334,7 +1334,7 @@ function refresh(){
      if(d.wifi.fallbackAp) setB('w-fb','b-yellow','On'); else setB('w-fb','b-gray','Off');
 
      var as=document.getElementsByClassName('apssid');
-     for(var a=0;a<as.length;a++) as[a].textContent=d.wifi.apSsid||'Printer-XXXXXX';
+     for(var a=0;a<as.length;a++) as[a].textContent=d.wifi.apSsid||'PRINTER-XXXXXX';
      var ips=document.getElementsByClassName('ipv');
      for(var k=0;k<ips.length;k++) ips[k].textContent=ip;
      var ips2=document.getElementsByClassName('ipv2');

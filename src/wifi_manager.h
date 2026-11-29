@@ -71,7 +71,7 @@ private:
   String _ssid;
   String _password;
   String _hostname;
-  String _apSsid;                  // Printer-XXXXXX (from STA MAC)
+  String _apSsid;                  // PRINTER-XXXXXX (from STA MAC)
   String _apPass;                  // from NVS, default AP_PASSWORD
   bool   _manualAp = false;        // AP opened by BOOT press
   bool   _staticIp = false;        // static IPv4 instead of DHCP on the client link

@@ -22,7 +22,7 @@ original Chinese docs with deep troubleshooting notes: [README.zh-CN.md](README.
   espota (`pio run -e ota -t upload`) uses the **admin password**: set `$env:PRINTER_ADMIN_PASS` first. It stays locked
   until the admin password is changed and, on boards upgraded from older firmware, until you log in once.
 
-## Setup hotspot (Printer-XXXXXX)
+## Setup hotspot (PRINTER-XXXXXX)
 Address **192.168.8.1/24** (DHCP for phones/PCs). If your router's LAN is also 192.168.8.x (common on GL.iNet and
 Huawei 4G/5G routers), change `AP_IP` in `src/config.h`, or the two subnets collide.
 Opens: (1) at boot when no Wi-Fi is saved, (2) after **5 failed connection attempts** (15 s each, ~75 s) – the device
@@ -58,7 +58,7 @@ while the firmware runs (it is the printer's USB host); it only appears as 303A:
 5 V to the printer's USB (a printer usually self-powers, but check your board's VBUS jumper/diode).
 
 ## First use
-1. Join hotspot **Printer-XXXXXX** (XXXXXX = last 3 bytes of the board's Wi-Fi MAC, also printed on the serial log;
+1. Join hotspot **PRINTER-XXXXXX** (XXXXXX = last 3 bytes of the board's Wi-Fi MAC, also printed on the serial log;
    password `12345678`, changeable on the System page), open `http://192.168.8.1`, log in `admin`/`admin`.
 2. Network → scan → connect to your Wi-Fi. Then System → change the admin password.
 3. The **Help** tab shows the exact addresses. Windows: add a TCP/IP printer → `<name>.local` or the IP → Raw, port 9100, untick SNMP → install the printer's driver.

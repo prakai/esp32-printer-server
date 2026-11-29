@@ -28,8 +28,8 @@
 #define DEFAULT_WIFI_PASSWORD ""
 
 // --- AP used for first-time provisioning ---
-// SSID = AP_SSID_PREFIX + last 3 bytes of the Wi-Fi STA MAC, e.g. "Printer-A1B2C3"
-#define AP_SSID_PREFIX "Printer-"
+// SSID = AP_SSID_PREFIX + last 3 bytes of the Wi-Fi STA MAC, e.g. "PRINTER-A1B2C3"
+#define AP_SSID_PREFIX "PRINTER-"
 #define AP_PASSWORD   "12345678"   // default; changeable on the System page (8-63 chars)
 #define AP_IP         192, 168, 8, 1        // setup hotspot address (also gateway/DNS for its clients)
 #define AP_MASK       255, 255, 255, 0
