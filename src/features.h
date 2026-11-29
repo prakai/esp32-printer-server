@@ -63,4 +63,24 @@ inline void apPassSave(const String& pass) {
   p.end();
 }
 
+// Static IPv4 for the client link; staticIp=false removes it (back to DHCP). Applied at boot.
+inline void netCfgSave(bool staticIp, const String& ip = "", const String& mask = "",
+                       const String& gw = "", const String& dns1 = "", const String& dns2 = "") {
+  Preferences p;
+  p.begin(NVS_NAMESPACE, false);
+  if (staticIp) {
+    p.putBool(NVS_KEY_IP_STATIC, true);
+    p.putString(NVS_KEY_IP_ADDR, ip);
+    p.putString(NVS_KEY_IP_MASK, mask);
+    p.putString(NVS_KEY_IP_GW, gw);
+    p.putString(NVS_KEY_IP_DNS1, dns1);
+    p.putString(NVS_KEY_IP_DNS2, dns2);
+  } else {
+    for (const char* k : {NVS_KEY_IP_STATIC, NVS_KEY_IP_ADDR, NVS_KEY_IP_MASK, NVS_KEY_IP_GW,
+                          NVS_KEY_IP_DNS1, NVS_KEY_IP_DNS2})
+      p.remove(k);
+  }
+  p.end();
+}
+
 #endif // FEATURES_H

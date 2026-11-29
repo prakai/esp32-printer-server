@@ -43,6 +43,13 @@ public:
   int  getRssiAvg() const;                                   // Average signal in the last minute (0 = not sampled yet)
   bool isFallbackAp() const { return _fallbackAp || _manualAp; }  // setup AP open while in station mode
   String getApSsid() const { return _apSsid; }
+  // Static IPv4 for the client link (loaded from NVS at boot; set from the web page, applied on reboot)
+  bool isStaticIp() const { return _staticIp; }
+  IPAddress cfgIp() const { return _ip; }
+  IPAddress cfgMask() const { return _mask; }
+  IPAddress cfgGw() const { return _gw; }
+  IPAddress cfgDns1() const { return _dns1; }
+  IPAddress cfgDns2() const { return _dns2; }
   // Short BOOT press: open the setup AP alongside the station link (closes after WIFI_MANUAL_AP_MS idle)
   void openApManual();
   unsigned long getRetryIntervalMs() const { return _retryMs; }
@@ -67,6 +74,8 @@ private:
   String _apSsid;                  // Printer-XXXXXX (from STA MAC)
   String _apPass;                  // from NVS, default AP_PASSWORD
   bool   _manualAp = false;        // AP opened by BOOT press
+  bool   _staticIp = false;        // static IPv4 instead of DHCP on the client link
+  IPAddress _ip, _mask, _gw, _dns1, _dns2;
   Preferences _prefs;
 
   // --- Connection health ---

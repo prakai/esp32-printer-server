@@ -25,6 +25,8 @@ void WiFiManager::_applyStationTuning() {
   // Auto-reconnect is disabled and handled centrally by task(): we want our own backoff cadence and escalation strategy;
   // letting IDF retry on its own would disrupt that cadence in weak-signal environments.
   WiFi.setAutoReconnect(false);
+  // Static IP lives on the STA netif, which WiFi.mode() may recreate: re-apply before every connect.
+  if (_staticIp && (WiFi.getMode() & WIFI_MODE_STA)) WiFi.config(_ip, _gw, _mask, _dns1, _dns2);
 }
 
 void WiFiManager::begin() {
@@ -41,6 +43,9 @@ void WiFiManager::begin() {
   if (_loadCredentials()) {
     // Non-blocking: attempt 1 starts now, task() counts failures and opens the AP after WIFI_AP_AFTER_FAILS.
     Serial.printf("[WiFi] Connecting to '%s' (attempt 1/%d)...\n", _ssid.c_str(), WIFI_AP_AFTER_FAILS);
+    if (_staticIp)
+      Serial.printf("[WiFi] Static IP %s mask %s gw %s dns %s\n", _ip.toString().c_str(),
+                    _mask.toString().c_str(), _gw.toString().c_str(), _dns1.toString().c_str());
     WiFi.mode(WIFI_STA);
     WiFi.setHostname(_hostname.c_str());
     _applyStationTuning();
@@ -478,6 +483,15 @@ bool WiFiManager::_loadCredentials() {
   String host = _prefs.getString(NVS_KEY_HOSTNAME, "");
   if (host.length() && host != MDNS_HOSTNAME) _hostname = host;  // old default "printserver" = not set
   _apPass   = _prefs.getString(NVS_KEY_AP_PASS, AP_PASSWORD);
+  _staticIp = _prefs.getBool(NVS_KEY_IP_STATIC, false);
+  if (_staticIp) {
+    bool ok = _ip.fromString(_prefs.getString(NVS_KEY_IP_ADDR, "")) &&
+              _mask.fromString(_prefs.getString(NVS_KEY_IP_MASK, "")) &&
+              _gw.fromString(_prefs.getString(NVS_KEY_IP_GW, ""));
+    if (!_dns1.fromString(_prefs.getString(NVS_KEY_IP_DNS1, ""))) _dns1 = _gw;
+    if (!_dns2.fromString(_prefs.getString(NVS_KEY_IP_DNS2, ""))) _dns2 = IPAddress();
+    if (!ok) _staticIp = false;   // incomplete settings: fall back to DHCP
+  }
   _prefs.end();
   if (_apPass.length() < 8 || _apPass.length() > 63) _apPass = AP_PASSWORD;  // softAP rejects others
 

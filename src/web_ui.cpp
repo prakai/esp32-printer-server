@@ -2,6 +2,7 @@
 #include "crashlog.h"
 #include "esp_task_wdt.h"
 #include "features.h"
+#include "net_util.h"
 #include "status_led.h"
 #include <HTTPUpdate.h>
 #include <NetworkClientSecure.h>
@@ -205,6 +206,7 @@ void WebUI::begin() {
              [this]() { _handleOtaUpload(); });
   _server.on("/api/ota/url",          HTTP_POST, [this]() { _handleOtaUrl(); });
   _server.on("/api/settings",         HTTP_POST, [this]() { _handleSettings(); });
+  _server.on("/api/network",          HTTP_POST, [this]() { _handleNetwork(); });
   _server.on("/api/debug",            HTTP_GET,  [this]() { _handleDebug(); });
   _server.onNotFound([this]() { _handleNotFound(); });
 
@@ -358,6 +360,7 @@ void WebUI::_handleFactoryReset() {
   featuresSave(Features());     // all features back on
   serverNameSave("");
   apPassSave("");
+  netCfgSave(false);
   Serial.println("[SYS] Factory reset, restarting");
   ESP.restart();
 }
@@ -388,6 +391,19 @@ void WebUI::_handleStatus() {
   j += "\"apIp\":\"" + String((WiFi.getMode() & WIFI_MODE_AP) ? WiFi.softAPIP().toString() : "") + "\",";
   j += "\"staIp\":\"" + String(_wifi.isConnected() ? WiFi.localIP().toString() : "") + "\",";
   j += "\"host\":\"" + _jsonEscape(_wifi.getHostname()) + "\",";
+  {
+    // Saved static config, or (DHCP) the live values to prefill the form
+    bool st = _wifi.isStaticIp(), up = _wifi.isConnected();
+    IPAddress ip = st ? _wifi.cfgIp() : (up ? WiFi.localIP() : IPAddress());
+    IPAddress mk = st ? _wifi.cfgMask() : (up ? WiFi.subnetMask() : IPAddress());
+    IPAddress gw = st ? _wifi.cfgGw() : (up ? WiFi.gatewayIP() : IPAddress());
+    IPAddress d1 = st ? _wifi.cfgDns1() : (up ? WiFi.dnsIP(0) : IPAddress());
+    IPAddress d2 = st ? _wifi.cfgDns2() : (up ? WiFi.dnsIP(1) : IPAddress());
+    j += "\"ipcfg\":{\"static\":" + String(st ? "true" : "false") +
+         ",\"ip\":\"" + ip.toString() + "\",\"mask\":\"" + mk.toString() +
+         "\",\"gw\":\"" + gw.toString() + "\",\"dns1\":\"" + d1.toString() +
+         "\",\"dns2\":\"" + d2.toString() + "\"},";
+  }
   j += "\"mode\":\"" + String(_wifi.getMode() == WSTATE_STATION ? "station" : "ap") + "\"},";
 
   j += "\"printer\":{";
@@ -609,6 +625,39 @@ void WebUI::_handleSettings() {
   serverNameSave(name);
   if (apPass.length()) apPassSave(apPass);
   Serial.printf("[Web] Settings saved (name=%s), restarting\n", name.c_str());
+  _server.send(200, "application/json", "{\"success\":true}");
+  delay(400);
+  ESP.restart();
+}
+
+static uint32_t hostOrder(const IPAddress& a) { return ipv4(a[0], a[1], a[2], a[3]); }
+
+// POST mode=dhcp | mode=static&ip=&mask=&gw=&dns1=&dns2= -> save to NVS + reboot
+void WebUI::_handleNetwork() {
+  if (!_requireAuth()) return;
+  if (_server.arg("mode") != "static") {
+    netCfgSave(false);
+    Serial.println("[Web] IP mode set to DHCP, restarting");
+  } else {
+    IPAddress ip, mask, gw, d1, d2;
+    if (!ip.fromString(_server.arg("ip")) || !mask.fromString(_server.arg("mask")) ||
+        !gw.fromString(_server.arg("gw"))) {
+      sendFail(_server, 400, "IP address, subnet mask and gateway are required (a.b.c.d)");
+      return;
+    }
+    if (!validStaticIp(hostOrder(ip), hostOrder(mask), hostOrder(gw))) {
+      sendFail(_server, 400, "Invalid combination: check the mask (/8-/30) and that the IP and gateway are in the same subnet");
+      return;
+    }
+    String s1 = _server.arg("dns1"), s2 = _server.arg("dns2");
+    if ((s1.length() && !d1.fromString(s1)) || (s2.length() && !d2.fromString(s2))) {
+      sendFail(_server, 400, "DNS must be an IPv4 address (a.b.c.d) or empty");
+      return;
+    }
+    netCfgSave(true, ip.toString(), mask.toString(), gw.toString(),
+               s1.length() ? d1.toString() : gw.toString(), s2.length() ? d2.toString() : "");
+    Serial.printf("[Web] Static IP %s saved, restarting\n", ip.toString().c_str());
+  }
   _server.send(200, "application/json", "{\"success\":true}");
   delay(400);
   ESP.restart();
@@ -901,6 +950,21 @@ label.sw input{width:16px;height:16px;accent-color:var(--acc)}
           The setup hotspot <b class="apssid">—</b> opens by itself after 5 failed connection attempts (about 75 s),
           or any time you briefly press the <b>BOOT</b> button (it closes again after 10 minutes unused).</div>
       </div>
+      <div class="card">
+        <h2>IP address (Wi-Fi client)</h2>
+        <select id="ip-mode" onchange="ipMode()">
+          <option value="dhcp">Automatic (DHCP)</option>
+          <option value="static">Static IP</option>
+        </select>
+        <input type="text" id="ip-addr" placeholder="IP address, e.g. 192.168.1.50" inputmode="decimal" autocomplete="off">
+        <input type="text" id="ip-mask" placeholder="Subnet mask, e.g. 255.255.255.0" inputmode="decimal" autocomplete="off">
+        <input type="text" id="ip-gw" placeholder="Gateway, e.g. 192.168.1.1" inputmode="decimal" autocomplete="off">
+        <input type="text" id="ip-dns1" placeholder="DNS 1 (empty = gateway)" inputmode="decimal" autocomplete="off">
+        <input type="text" id="ip-dns2" placeholder="DNS 2 (optional)" inputmode="decimal" autocomplete="off">
+        <div class="btns"><button class="btn btn-primary btn-sm" onclick="saveIp()">Save &amp; restart</button></div>
+        <div class="hint">Pick an address outside the router's DHCP range. If the device becomes unreachable,
+          briefly press <b>BOOT</b> and open <b>http://192.168.4.1</b> from the <b class="apssid">—</b> hotspot to switch back to DHCP.</div>
+      </div>
       <div class="card box-none" id="wifi-off">
         <h2>Connect to another Wi-Fi</h2>
         <div class="hint" style="margin-top:0">Wi-Fi setup from the web is turned off (System → Server name &amp; features).
@@ -1007,6 +1071,8 @@ label.sw input{width:16px;height:16px;accent-color:var(--acc)}
             <li>If detection fails: "<b>Custom</b>" → protocol <b>Raw</b>, port <b>9100</b></li>
             <li><b>Untick "SNMP Status Enabled"</b></li>
             <li>Choose the installed <b><span class="pmdl">this printer</span></b> driver</li>
+            <li>Printer properties → <b>Ports</b> → <b>untick "Enable bidirectional support"</b>
+              (needed for Canon PIXMA and other host-based printers; e.g. Canon G3031 works with the <b>Canon G3010 series</b> driver)</li>
           </ol>
         </div>
         <div>
@@ -1195,6 +1261,7 @@ function refresh(){
      $('y-fw').textContent = d.stats.fw;
 
      fillSettings(d);
+     fillIp(d);
      hist(d);
      if(d.features){
        show('ota-card',d.features.ota); show('ota-off',!d.features.ota);
@@ -1340,6 +1407,37 @@ function scanWifi(){
       if(Date.now()-t0<20000){setTimeout(poll,1500)} else done(null);
     });
   })();
+}
+var ipLoaded=false;
+function fillIp(d){
+  var c=d.wifi&&d.wifi.ipcfg; if(ipLoaded||!c) return; ipLoaded=true;
+  $('ip-mode').value=c.static?'static':'dhcp';
+  var z=function(v){return v==='0.0.0.0'?'':v};
+  $('ip-addr').value=z(c.ip);$('ip-mask').value=z(c.mask);$('ip-gw').value=z(c.gw);
+  $('ip-dns1').value=z(c.dns1);$('ip-dns2').value=z(c.dns2);
+  ipMode();
+}
+function ipMode(){
+  var on=$('ip-mode').value==='static';
+  ['ip-addr','ip-mask','ip-gw','ip-dns1','ip-dns2'].forEach(function(i){$(i).disabled=!on});
+}
+function isIp(v){return /^(25[0-5]|2[0-4]\d|1?\d?\d)(\.(25[0-5]|2[0-4]\d|1?\d?\d)){3}$/.test(v)}
+function saveIp(){
+  var st=$('ip-mode').value==='static',b='mode='+(st?'static':'dhcp');
+  if(st){
+    var f={ip:$('ip-addr').value.trim(),mask:$('ip-mask').value.trim(),gw:$('ip-gw').value.trim(),
+           dns1:$('ip-dns1').value.trim(),dns2:$('ip-dns2').value.trim()};
+    if(!isIp(f.ip)||!isIp(f.mask)||!isIp(f.gw)){toast('Enter IP, subnet mask and gateway as a.b.c.d','err');return}
+    if((f.dns1&&!isIp(f.dns1))||(f.dns2&&!isIp(f.dns2))){toast('DNS must be a.b.c.d or empty','err');return}
+    for(var k in f) b+='&'+k+'='+encodeURIComponent(f[k]);
+  }
+  if(!confirm(st?('Use static IP '+$('ip-addr').value.trim()+' and restart? Open the page at the new address afterwards.')
+                :'Use DHCP and restart?')) return;
+  post('/api/network',b).then(function(d){
+    if(d.success){toast('Saved, restarting…','ok');
+      setTimeout(function(){ if(st) location.href='http://'+$('ip-addr').value.trim()+'/'; else location.reload() },12000)}
+    else if(!d.fail) toast(d.error||'Save failed','err');
+  });
 }
 function connectWifi(){
   var s=$('w-sel').value,p=$('w-pass').value;

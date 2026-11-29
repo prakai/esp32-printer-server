@@ -205,6 +205,12 @@
 #define NVS_KEY_ADM_SALT  "adm_salt"
 #define NVS_KEY_ADM_HASH  "adm_hash"
 #define NVS_KEY_AP_PASS   "ap_pass"
+#define NVS_KEY_IP_STATIC "ip_static"  // 1 = static IPv4 on the Wi-Fi client link
+#define NVS_KEY_IP_ADDR   "ip_addr"
+#define NVS_KEY_IP_MASK   "ip_mask"
+#define NVS_KEY_IP_GW     "ip_gw"
+#define NVS_KEY_IP_DNS1   "ip_dns1"
+#define NVS_KEY_IP_DNS2   "ip_dns2"
 #define NVS_KEY_ADM_SET   "adm_set"   // 1 = user has changed the password (no longer factory default)
 
 // ============================================================

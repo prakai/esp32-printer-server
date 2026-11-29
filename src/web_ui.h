@@ -57,6 +57,7 @@ private:
   void _handleOtaUpload();  // Streams to flash during upload
   void _handleOtaUrl();     // download firmware from an https:// URL
   void _handleSettings();   // server name + feature switches
+  void _handleNetwork();    // DHCP / static IPv4 for the client link
   bool _wifiWebAllowed();
   void _handleDebug();      // Read RTC crash log
   void _handleNotFound();

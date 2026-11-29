@@ -15,6 +15,8 @@ original Chinese docs with deep troubleshooting notes: [README.zh-CN.md](README.
   USB/IP :3240, job history, status LED. The admin page and setup hotspot can't be disabled (no lock-out).
 - **Job history**: last 20 jobs on the Overview tab (RAM only)
 - **Help tab**: addresses for both the Wi-Fi network (client IP) and the setup hotspot (AP IP), plus Windows/Linux steps
+- **Static IP** (Network tab): DHCP or a fixed IPv4/mask/gateway/DNS for the Wi-Fi client link, applied on restart.
+  Locked out by a wrong address? Short-press BOOT, join the hotspot, open `http://192.168.4.1` and switch back to DHCP.
 - **OTA**: upload `.bin` from the page, or **update from an `https://` URL** (certificate checked against the built-in CA bundle)
 
 ## Setup hotspot (Printer-XXXXXX)
@@ -56,3 +58,6 @@ while the firmware runs (it is the printer's USB host); it only appears as 303A:
 2. Network → scan → connect to your Wi-Fi. Then System → change the admin password.
 3. The **Help** tab shows the exact addresses. Windows: add a TCP/IP printer → `<name>.local` or the IP → Raw, port 9100, untick SNMP → install the printer's driver.
    Linux: `lpadmin -p office -E -v socket://<ip>:9100 -m <driver>`.
+4. **Canon PIXMA** (tested: G3031): driver **Canon G3010 series**, Standard TCP/IP port → Raw 9100, SNMP off, and in
+   the printer's Ports tab **untick "Enable bidirectional support"** (with it on, the driver waits for a status reply and
+   sends nothing). The web "Print test page" is refused for Canon: these printers only accept data from the driver.

@@ -81,7 +81,9 @@ static const PrinterProfile PROFILES[] = {
   // ---- Canon ------------------------------------------------------------
   // Most Canon models respond to Device ID and need no special handling; the vendor-level fallback is only used to
   // allow trying the vendor-specific bulk interface when the standard printer class interface is missing.
-  {0x04A9, PID_ANY, nullptr, Q_VENDOR_IFACE},
+  // Q_NO_TEXT_TESTPAGE: Canon USB printers are PIXMA/MAXIFY (IJ raster) or LBP (UFR II / CAPT), all host-based;
+  // none prints raw ASCII, so the built-in text test page would silently do nothing (seen on G3031).
+  {0x04A9, PID_ANY, nullptr, Q_VENDOR_IFACE | Q_NO_TEXT_TESTPAGE},
 
   // ---- Samsung / Kyocera / Xerox / Lexmark / OKI / Dell / Ricoh ---------
   {0x04E8, PID_ANY, nullptr, 0},

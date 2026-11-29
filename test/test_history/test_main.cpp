@@ -2,6 +2,7 @@
 #include <unity.h>
 #include "../../src/job_history.h"
 #include "../../src/status_led.h"
+#include "../../src/net_util.h"
 
 void setUp() {}
 void tearDown() {}
@@ -35,6 +36,19 @@ void test_led_patterns() {
   TEST_ASSERT_FALSE(ledPatOn(PAT_OFF, 0));
 }
 
+void test_static_ip() {
+  const uint32_t m24 = ipv4(255, 255, 255, 0);
+  TEST_ASSERT_TRUE(validStaticIp(ipv4(192, 168, 1, 50), m24, ipv4(192, 168, 1, 1)));
+  TEST_ASSERT_TRUE(validStaticIp(ipv4(10, 0, 5, 9), ipv4(255, 0, 0, 0), ipv4(10, 0, 0, 1)));
+  TEST_ASSERT_FALSE(validStaticIp(ipv4(192, 168, 2, 50), m24, ipv4(192, 168, 1, 1)));   // other subnet
+  TEST_ASSERT_FALSE(validStaticIp(ipv4(192, 168, 1, 1), m24, ipv4(192, 168, 1, 1)));    // ip == gw
+  TEST_ASSERT_FALSE(validStaticIp(ipv4(192, 168, 1, 0), m24, ipv4(192, 168, 1, 1)));    // network addr
+  TEST_ASSERT_FALSE(validStaticIp(ipv4(192, 168, 1, 255), m24, ipv4(192, 168, 1, 1)));  // broadcast
+  TEST_ASSERT_FALSE(validStaticIp(ipv4(192, 168, 1, 50), ipv4(255, 0, 255, 0), ipv4(192, 168, 1, 1)));  // holes
+  TEST_ASSERT_FALSE(validStaticIp(ipv4(192, 168, 1, 50), 0, ipv4(192, 168, 1, 1)));     // /0
+  TEST_ASSERT_FALSE(validStaticIp(ipv4(127, 0, 0, 5), ipv4(255, 0, 0, 0), ipv4(127, 0, 0, 1)));  // loopback
+}
+
 void test_server_name() {
   TEST_ASSERT_TRUE(validServerName("printserver"));
   TEST_ASSERT_TRUE(validServerName("printer-cab92c"));   // default = lowercase AP SSID
@@ -53,6 +67,7 @@ static int runAll() {
   RUN_TEST(test_ring_wraps_newest_first);
   RUN_TEST(test_server_name);
   RUN_TEST(test_led_patterns);
+  RUN_TEST(test_static_ip);
   return UNITY_END();
 }
 
