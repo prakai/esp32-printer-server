@@ -40,14 +40,16 @@ void WiFiManager::begin() {
   Serial.printf("[WiFi] STA MAC: %02X:%02X:%02X:%02X:%02X:%02X  setup AP SSID: %s\n",
                 mac[0], mac[1], mac[2], mac[3], mac[4], mac[5], ssid);
 
-  if (_loadCredentials()) {
+  bool haveCreds = _loadCredentials();   // also loads the saved server name
+  // The core copies this onto the STA netif only inside WiFi.mode() when STA turns on, so set it first (DHCP option 12)
+  WiFi.setHostname(_hostname.c_str());
+  if (haveCreds) {
     // Non-blocking: attempt 1 starts now, task() counts failures and opens the AP after WIFI_AP_AFTER_FAILS.
     Serial.printf("[WiFi] Connecting to '%s' (attempt 1/%d)...\n", _ssid.c_str(), WIFI_AP_AFTER_FAILS);
     if (_staticIp)
       Serial.printf("[WiFi] Static IP %s mask %s gw %s dns %s\n", _ip.toString().c_str(),
                     _mask.toString().c_str(), _gw.toString().c_str(), _dns1.toString().c_str());
     WiFi.mode(WIFI_STA);
-    WiFi.setHostname(_hostname.c_str());
     _applyStationTuning();
     WiFi.begin(_ssid.c_str(), _password.c_str());
     _mode         = WSTATE_STATION;
@@ -112,8 +114,8 @@ void WiFiManager::_onLinkRegained() {
     _fallbackAp = false;
     if (_apIsUp()) _apOffAtMs = millis() + (_apHasClients() ? WIFI_AP_LINGER_MS : 1);
   }
-  Serial.printf("[WiFi] ✓ Reconnected, IP: %s (reconnect #%u, handshake round %u)\n",
-                WiFi.localIP().toString().c_str(),
+  Serial.printf("[WiFi] ✓ Reconnected, IP: %s host %s (reconnect #%u, handshake round %u)\n",
+                WiFi.localIP().toString().c_str(), WiFi.STA.getHostname(),
                 (unsigned)_reconnectCount, (unsigned)_linkEpoch);
 }
 
@@ -402,7 +404,6 @@ void WiFiManager::_startConnect(bool background) {
   if (!background) Serial.printf("[WiFi] Trying to connect to '%s' (hotspot stays on)...\n", _pendSsid.c_str());
   // Keep AP_STA if the hotspot is up; never turn the hotspot off here
   WiFi.mode(_apIsUp() ? WIFI_AP_STA : WIFI_STA);
-  WiFi.setHostname(_hostname.c_str());
   _applyStationTuning();
   WiFi.disconnect(false);
   WiFi.begin(_pendSsid.c_str(), _pendPass.c_str());
@@ -428,7 +429,8 @@ void WiFiManager::_pollConnect() {
     _manualAp     = false;
     _linkEpoch++;
     if (!_connBackground) _connState = CONN_OK;
-    Serial.printf("[WiFi] ✓ Connected '%s'! IP: %s\n", _ssid.c_str(), getStaIP().c_str());
+    Serial.printf("[WiFi] ✓ Connected '%s'! IP: %s  host %s\n", _ssid.c_str(), getStaIP().c_str(),
+                  WiFi.STA.getHostname());
     if (_apIsUp()) {
       // If someone is on the hotspot (the phone doing provisioning), keep it a while so the page gets the new IP; otherwise turn off now
       _apOffAtMs = millis() + (_apHasClients() ? WIFI_AP_LINGER_MS : 1);
