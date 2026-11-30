@@ -718,11 +718,13 @@ header.top{display:flex;align-items:center;justify-content:space-between;gap:12p
 .brand .s{font-size:.74rem;color:var(--tx3);margin-top:1px;overflow:hidden;text-overflow:ellipsis}
 .chip{font-size:.72rem;color:var(--tx2);background:var(--card2);border:1px solid var(--line);
   padding:4px 10px;border-radius:999px;white-space:nowrap}
-nav.tabs{display:flex;gap:4px;overflow-x:auto;padding:6px 0 10px;border-bottom:1px solid var(--line);margin-bottom:14px}
-.tab{flex:none;background:transparent;border:none;color:var(--tx3);font-size:.86rem;font-weight:600;
-  padding:8px 14px;border-radius:9px;cursor:pointer;transition:.15s;white-space:nowrap;font-family:inherit}
+/* folder tabs: the base line is an inset shadow (overflow-x would clip a -1px overlap); the active tab's bg covers it */
+nav.tabs{display:flex;gap:2px;overflow-x:auto;padding:6px 0 0;box-shadow:inset 0 -1px 0 var(--line);margin-bottom:14px}
+.tab{flex:none;background:transparent;border:1px solid transparent;border-bottom:none;color:var(--tx3);
+  font-size:.86rem;font-weight:600;padding:8px 14px;border-radius:9px 9px 0 0;cursor:pointer;transition:.15s;
+  white-space:nowrap;font-family:inherit}
 .tab:hover{color:var(--tx2);background:var(--card)}
-.tab.active{color:#fff;background:var(--acc)}
+.tab.active{color:var(--tx);background:var(--bg);border-color:var(--line);box-shadow:inset 0 2px 0 var(--acc)}
 .panel{display:none}.panel.on{display:block}
 .grid{display:grid;grid-template-columns:repeat(auto-fit,minmax(min(320px,100%),1fr));gap:13px}
 .card{background:var(--card);border:1px solid var(--line);border-radius:13px;padding:15px 17px}
@@ -747,6 +749,10 @@ nav.tabs{display:flex;gap:4px;overflow-x:auto;padding:6px 0 10px;border-bottom:1
 select,input[type=text],input[type=password],input[type=file]{width:100%;padding:9px 11px;margin-bottom:9px;
   background:#0f1729;border:1px solid var(--line);border-radius:9px;color:var(--tx);font-size:.88rem;font-family:inherit}
 select:focus,input:focus{outline:none;border-color:var(--acc)}
+input[type=file]{color:var(--tx2);cursor:pointer}
+input[type=file]::file-selector-button{margin-right:10px;padding:7px 12px;border:none;border-radius:9px;background:var(--card2);
+  color:var(--tx);font-size:.8rem;font-weight:600;font-family:inherit;cursor:pointer;transition:.16s}
+input[type=file]::file-selector-button:hover{opacity:.86}
 input::placeholder{color:#54637a}
 .bar{height:6px;background:var(--card2);border-radius:3px;overflow:hidden;margin-top:10px}
 .fill{height:100%;background:var(--acc);width:0;transition:width .25s}
