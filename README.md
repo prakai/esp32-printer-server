@@ -66,3 +66,5 @@ while the firmware runs (it is the printer's USB host); it only appears as 303A:
 4. **Canon PIXMA** (tested: G3031): driver **Canon G3010 series**, Standard TCP/IP port → Raw 9100, SNMP off, and in
    the printer's Ports tab **untick "Enable bidirectional support"** (with it on, the driver waits for a status reply and
    sends nothing). The web "Print test page" is refused for Canon: these printers only accept data from the driver.
+5. **HP LaserJet Professional M1132 MFP** (tested): same TCP/IP setup as step 3; "Enable bidirectional support"
+   can stay **on**. Only the Canon driver above needs it off.
