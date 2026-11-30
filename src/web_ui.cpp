@@ -78,8 +78,7 @@ String WebUI::_jsonEscape(const String& s) {
 }
 
 WebUI::WebUI(WiFiManager& wifi, UsbPrinter& printer, PrintServer& printSvr)
-  : _server(WEB_SERVER_PORT), _wifi(wifi), _printer(printer), _printSvr(printSvr),
-    _otaRejected(false) {}
+  : _server(WEB_SERVER_PORT), _wifi(wifi), _printer(printer), _printSvr(printSvr) {}
 
 // ===============================================================
 //  Authentication
@@ -186,8 +185,8 @@ void WebUI::begin() {
   // all others are dropped in _collectHeader as "header skipped".
   // Without registering Cookie / Origin here, hasHeader("Cookie") is always false ->
   // login succeeds but every later request gets 401.
-  static const char* kCollect[] = {"Cookie", "Origin"};
-  _server.collectHeaders(kCollect, 2);
+  static const char* kCollect[] = {"Cookie", "Origin", "Content-Type"};   // Content-Type: see _handleOtaUpload
+  _server.collectHeaders(kCollect, 3);
 
   _server.on("/",                     HTTP_GET,  [this]() { _handleRoot(); });
   _server.on("/api/auth/state",       HTTP_GET,  [this]() { _handleAuthState(); });
@@ -485,7 +484,6 @@ void WebUI::_handleStatus() {
   j += "\"rxBytes\":" + String(_printer.getRxBytes()) + ",";
   // Connections rejected because a job was already running (rises when the Windows spooler retries)
   j += "\"rejected\":" + String(_printSvr.getRejectedCount()) + ",";
-  j += "\"lastJob\":\"" + _jsonEscape(_printSvr.getLastJob()) + "\",";
   j += "\"uptime\":" + String(millis() / 1000) + ",";
   j += "\"freeHeap\":" + String(ESP.getFreeHeap()) + ",";
   j += "\"freePsram\":" + String(ESP.getFreePsram()) + ",";
@@ -496,12 +494,11 @@ void WebUI::_handleStatus() {
   j += "\"features\":{";
   j += "\"mdns\":" + String(g_feat.mdns ? "true" : "false") + ",";
   j += "\"ipp\":" + String(g_feat.ipp ? "true" : "false") + ",";
-  j += "\"usbip\":" + String(g_feat.usbip ? "true" : "false") + ",";
-  j += "\"history\":" + String(g_feat.history ? "true" : "false") + "},";
+  j += "\"usbip\":" + String(g_feat.usbip ? "true" : "false") + "},";
 
   // newest first: [endUptimeS, client, proto, bytes, durationMs, ok]
   j += "\"history\":[";
-  if (g_feat.history) {
+  {
     static JobRecord hist[PrintServer::HISTORY_LEN];   // static: keep 1 KB off the loop stack
     size_t n = _printSvr.getHistory(hist, PrintServer::HISTORY_LEN);
     for (size_t i = 0; i < n; i++) {
@@ -589,7 +586,7 @@ static void sendFail(WebServer& s, int code, const String& err) {
   s.send(code, "application/json; charset=utf-8", "{\"success\":false,\"error\":\"" + err + "\"}");
 }
 
-// POST name=<server name>&mdns=1&ipp=1&usbip=1&history=1 -> save to NVS + reboot
+// POST name=<server name>&mdns=1&ipp=1&usbip=1 -> save to NVS + reboot
 void WebUI::_handleSettings() {
   if (!_requireAuth()) return;
   String name = _server.arg("name");
@@ -608,7 +605,6 @@ void WebUI::_handleSettings() {
   f.mdns    = _server.arg("mdns") == "1";
   f.ipp     = _server.arg("ipp") == "1";
   f.usbip   = _server.arg("usbip") == "1";
-  f.history = _server.arg("history") == "1";
   featuresSave(f);
   serverNameSave(name);
   if (apPass.length()) apPassSave(apPass);
@@ -655,7 +651,7 @@ void WebUI::_handleNetwork() {
 // HTTPS: certificate checked against the built-in root-CA bundle (no setInsecure()).
 // HTTP: no transport security (user's choice, for a trusted LAN).
 void WebUI::_handleOtaUrl() {
-  if (!_requireAuth()) return;
+  // No auth (user's choice): anyone on the LAN can update the firmware.
   String url = _server.arg("url");
   url.trim();
   bool tls = url.startsWith("https://");
@@ -851,7 +847,6 @@ label.sw input{width:16px;height:16px;accent-color:var(--acc)}
         <div class="row"><span class="k">Failed jobs</span><span class="v" id="s-fail">0</span></div>
         <div class="row"><span class="k">USB transfer errors</span><span class="v" id="s-txerr">0</span></div>
         <div class="row"><span class="k">Rejected while busy</span><span class="v" id="s-rej">0</span></div>
-        <div class="row"><span class="k">Last job</span><span class="v" id="s-last">—</span></div>
       </div>
 
       <div class="card">
@@ -863,7 +858,7 @@ label.sw input{width:16px;height:16px;accent-color:var(--acc)}
       </div>
 
       <div class="card" id="hist-card">
-        <h2>Job history (last 5, cleared on reboot)</h2>
+        <h2>Job history (last 3, cleared on reboot)</h2>
         <div style="overflow-x:auto"><table class="h"><thead><tr><th>Ended</th><th>Client</th><th>Proto</th><th>Size</th><th>Time</th><th>Result</th></tr></thead>
         <tbody id="hist-body"><tr><td colspan="6">No jobs yet</td></tr></tbody></table></div>
       </div>
@@ -898,7 +893,7 @@ label.sw input{width:16px;height:16px;accent-color:var(--acc)}
           An unresponsive printer can take up to 30 s; the web page stays usable meanwhile.</div>
         <div class="btns">
           <button class="btn btn-primary btn-sm" id="btn-testpage" onclick="testPage()">Print test page</button>
-          <button class="btn btn-sm" onclick="prnReset()">Soft-reset printer</button>
+          <button class="btn btn-sm" id="btn-prnreset" onclick="prnReset()">Soft-reset printer</button>
         </div>
         <div class="hint" id="tp-note" style="display:none">
           This is a host-based printer (it only understands data from the PC driver). The built-in plain-text
@@ -971,7 +966,6 @@ label.sw input{width:16px;height:16px;accent-color:var(--acc)}
         <label class="sw"><input type="checkbox" id="cfg-mdns"> mDNS / auto-discovery</label>
         <label class="sw"><input type="checkbox" id="cfg-ipp"> IPP server (port 631)</label>
         <label class="sw"><input type="checkbox" id="cfg-usbip"> USB/IP server (port 3240, no password, Linux only)</label>
-        <label class="sw"><input type="checkbox" id="cfg-history"> Job history</label>
         <div class="btns"><button class="btn btn-primary btn-sm" onclick="saveSettings()">Save &amp; restart</button></div>
         <div class="hint">The admin page, setup hotspot, Wi-Fi setup, firmware update and status LED are always on.</div>
       </div>
@@ -1197,7 +1191,7 @@ function fillSettings(d){
   if(cfgLoaded||!d.features) return;
   cfgLoaded=true;
   $('cfg-name').value=d.name||'';
-  ['mdns','ipp','usbip','history'].forEach(function(k){$('cfg-'+k).checked=!!d.features[k]});
+  ['mdns','ipp','usbip'].forEach(function(k){$('cfg-'+k).checked=!!d.features[k]});
 }
 function saveSettings(){
   var n=$('cfg-name').value.trim().toLowerCase();
@@ -1206,16 +1200,13 @@ function saveSettings(){
   if(ap.length&&(ap.length<8||ap.length>63)){toast('AP password must be 8-63 characters','err');return}
   if(!confirm('Save settings and restart the device?')) return;
   var b='name='+encodeURIComponent(n)+'&appass='+encodeURIComponent(ap);
-  ['mdns','ipp','usbip','history'].forEach(function(k){b+='&'+k+'='+($('cfg-'+k).checked?1:0)});
+  ['mdns','ipp','usbip'].forEach(function(k){b+='&'+k+'='+($('cfg-'+k).checked?1:0)});
   post('/api/settings',b).then(function(d){
     if(d.success){toast('Saved, restarting…','ok');setTimeout(function(){location.reload()},12000)}
     else if(!d.fail) toast(d.error||'Save failed','err');
   });
 }
 function hist(d){
-  var on=d.features&&d.features.history;
-  show('hist-card',on);
-  if(!on) return;
   var h=d.history||[],up=d.stats.uptime,rows='';
   for(var i=0;i<h.length;i++){var r=h[i],ago=up-r[0];
     rows+='<tr><td>'+(ago<60?ago+'s':ago<3600?Math.floor(ago/60)+'m':Math.floor(ago/3600)+'h')+' ago</td><td>'+esc(r[1])+'</td><td>'+esc(r[2])+
@@ -1253,6 +1244,8 @@ function refresh(){
 
      // Printer
      var ps=d.printer.state;
+     var talk=(ps===2||ps===3);   // only when the printer answers
+     $('btn-testpage').disabled=!talk; $('btn-prnreset').disabled=!talk;
      if(ps===3) setB('p-state','b-green pulse','Printing');
      else if(ps===2) setB('p-state','b-green','Ready');
      else if(ps===1) setB('p-state','b-yellow','Initializing');
@@ -1318,7 +1311,6 @@ function refresh(){
      $('s-fail').textContent=d.stats.failedJobs;
      $('s-txerr').textContent=d.stats.txErrors;
      $('s-rej').textContent=d.stats.rejected;
-     $('s-last').textContent=d.stats.lastJob||'—';
 
      // Wi-Fi
      if(d.wifi.connected) setB('w-state','b-green','Connected');
@@ -1513,19 +1505,14 @@ void WebUI::_sendPage() {
 // ---------------------------------------------------------------
 // Web OTA: multipart upload, written to flash as received, no large memory use
 void WebUI::_handleOtaUpload() {
+  // A non-multipart body reaches this callback via the raw path, where upload() is a null reference (crash):
+  // ignore it, and _handleOta answers "No firmware file received".
+  if (!_server.header("Content-Type").startsWith("multipart/")) return;
   HTTPUpload& up = _server.upload();
 
   if (up.status == UPLOAD_FILE_START) {
     _otaError = "";
-    _otaRejected = false;
-
-    // 1) Must be logged in, and not with the factory default password (flashing with the default password = no protection at all)
-    if (!_reqToken().length() || !_auth.validate(_reqToken()) || !_auth.hasCustomPassword()) {
-      _otaRejected = true;
-      _otaError = "Not logged in, or the factory default password is still in use";
-      Serial.println("[OTA] Rejected: not authorized");
-      return;
-    }
+    // No auth (user's choice): anyone on the LAN can upload firmware.
 
     Serial.printf("[OTA] Writing: %s\n", up.filename.c_str());
 
@@ -1540,7 +1527,7 @@ void WebUI::_handleOtaUpload() {
     return;
   }
 
-  if (_otaRejected || _otaError.length()) return;
+  if (_otaError.length()) return;
 
   if (up.status == UPLOAD_FILE_WRITE) {
     // The whole upload blocks loop(), so the watchdog must be fed here, otherwise the WDT resets the board midway
@@ -1575,18 +1562,17 @@ void WebUI::_handleOtaUpload() {
 }
 
 void WebUI::_handleOta() {
-  // v2.9.7: auth is done only in FILE_START of the upload callback; a POST without a file never enters the callback,
-  // so the old version replied success and rebooted -> anyone on the LAN could reboot the device endlessly.
-  if (!_otaRejected && !_otaError.length() && !Update.isFinished()) {
+  // A POST without a file never enters the upload callback: refuse it, or anyone on the LAN could reboot the device endlessly.
+  // Update.isFinished() is also true before any upload (size 0 == progress 0), so require a non-empty image.
+  if (!_otaError.length() && (!Update.isFinished() || Update.size() == 0)) {
     _otaError = "No firmware file received";
   }
-  if (_otaRejected || _otaError.length()) {
+  if (_otaError.length()) {
     otaResumePrintTask();
     Update.abort();
     String j = "{\"success\":false,\"error\":\"" + _jsonEscape(_otaError) + "\"}";
-    _server.send(_otaRejected ? 403 : 500, "application/json; charset=utf-8", j);
+    _server.send(500, "application/json; charset=utf-8", j);
     _otaError = "";
-    _otaRejected = false;
     return;
   }
   _server.send(200, "application/json", "{\"success\":true}");

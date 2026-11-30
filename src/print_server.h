@@ -49,7 +49,6 @@ public:
   uint32_t  getTotalJobs() const { return _totalJobs; }
   uint32_t  getTotalBytes() const { return _totalBytes; }
   uint32_t  getFailedJobs() const { return _failedJobs; }
-  String    getLastJob() const { return String(_lastJob); }
   unsigned long getLastJobMs() const { return _lastJobMs; }
   uint32_t  getRejectedCount() const { return _rejectedCount; }
 
@@ -79,7 +78,7 @@ public:
   void endExternalJob(bool success, size_t bytes);
   bool externalJobActive() const { return _extJobActive; }
 
-  static const size_t HISTORY_LEN = 5;
+  static const size_t HISTORY_LEN = 3;
   // Copies up to `max` records (newest first) under a lock; returns how many.
   size_t getHistory(JobRecord* out, size_t max);
 

@@ -131,7 +131,6 @@ bool PrintServer::beginExternalJob(const char* clientIP) {
 }
 
 void PrintServer::_recordJob(bool ok, size_t bytes, unsigned long ms) {
-  if (!g_feat.history) return;
   JobRecord r = {};
   r.endUptimeS = millis() / 1000;
   r.bytes      = bytes;

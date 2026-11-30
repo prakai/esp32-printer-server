@@ -212,7 +212,6 @@
 #define NVS_KEY_IP_GW     "ip_gw"
 #define NVS_KEY_IP_DNS1   "ip_dns1"
 #define NVS_KEY_IP_DNS2   "ip_dns2"
-#define NVS_KEY_ADM_OTA   "adm_ota"   // unsalted SHA-256 of the admin password, for espota (ArduinoOTA)
 #define NVS_KEY_ADM_SET   "adm_set"   // 1 = user has changed the password (no longer factory default)
 
 // ============================================================

@@ -1,7 +1,7 @@
 #ifndef FEATURES_H
 #define FEATURES_H
 // Feature switches set from the admin page, stored in NVS, applied at boot (change = reboot).
-// The admin page, setup AP, Wi-Fi setup from the page, OTA and the status LED are always on (not switchable),
+// The admin page, setup AP, Wi-Fi setup from the page, OTA, job history and the status LED are always on (not switchable),
 // so a bad setting can never lock the user out.
 #include <Preferences.h>
 #include "config.h"
@@ -10,7 +10,6 @@ struct Features {
   bool mdns    = true;   // mDNS / AirPrint advertising
   bool ipp     = true;   // IPP server :631
   bool usbip   = true;   // USB/IP server :3240 (no auth! only for Linux CUPS hosts)
-  bool history = true;   // job history on the overview page
 };
 
 extern Features g_feat;
@@ -21,7 +20,6 @@ inline void featuresLoad() {
   g_feat.mdns    = p.getBool("f_mdns", true);
   g_feat.ipp     = p.getBool("f_ipp", true);
   g_feat.usbip   = p.getBool("f_usbip", true);
-  g_feat.history = p.getBool("f_hist", true);
   p.end();
 }
 
@@ -31,7 +29,6 @@ inline void featuresSave(const Features& f) {
   p.putBool("f_mdns", f.mdns);
   p.putBool("f_ipp", f.ipp);
   p.putBool("f_usbip", f.usbip);
-  p.putBool("f_hist", f.history);
   p.end();
 }
 

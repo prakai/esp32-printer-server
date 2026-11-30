@@ -11,16 +11,15 @@ original Chinese docs with deep troubleshooting notes: [README.zh-CN.md](README.
 - English web UI and logs
 - **Server name** (System tab): used for `<name>.local`, DHCP hostname, mDNS/AirPrint name, OTA hostname.
   Default = the hotspot SSID in lowercase, e.g. `printer-cab92c.local`
-- **Feature switches** (System tab, saved in NVS, applied on reboot): mDNS, IPP :631, USB/IP :3240, job history.
-  Always on: admin page, setup hotspot, Wi-Fi setup from the page, OTA, status LED.
-- **Job history**: last 5 jobs on the Overview tab (RAM only)
+- **Feature switches** (System tab, saved in NVS, applied on reboot): mDNS, IPP :631, USB/IP :3240.
+  Always on: admin page, setup hotspot, Wi-Fi setup from the page, OTA, job history, status LED.
+- **Job history**: last 3 jobs on the Overview tab (RAM only)
 - **Help tab**: addresses for both the Wi-Fi network (client IP) and the setup hotspot (AP IP), plus Windows/Linux steps
 - **Static IP** (Network tab): DHCP or a fixed IPv4/mask/gateway/DNS for the Wi-Fi client link, applied on restart.
   Locked out by a wrong address? Short-press BOOT, join the hotspot, open `http://192.168.8.1` and switch back to DHCP.
 - **OTA**: upload `.bin` from the page, or update from an `http://` / `https://` URL (HTTPS certificate checked against the
-  built-in CA bundle; HTTP is unverified, use it only on a trusted LAN). Needs a changed admin password.
-  espota (`pio run -e ota -t upload`) uses the **admin password**: set `$env:PRINTER_ADMIN_PASS` first. It stays locked
-  until the admin password is changed and, on boards upgraded from older firmware, until you log in once.
+  built-in CA bundle; HTTP is unverified, use it only on a trusted LAN), or espota (`pio run -e ota -t upload`).
+  **No password on any OTA path**: anyone on the same network can replace the firmware, so use it only on a trusted LAN.
 
 ## Setup hotspot (PRINTER-XXXXXX)
 Address **192.168.8.1/24** (DHCP for phones/PCs). If your router's LAN is also 192.168.8.x (common on GL.iNet and

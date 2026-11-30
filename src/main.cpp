@@ -201,27 +201,7 @@ void setupMDNS()
 }
 
 // --- OTA ---
-// espota password = admin password (hash from Auth). Factory default / not yet known -> a random
-// hash, i.e. espota locked, like the web upload which also refuses the default password.
-void applyOtaPassword()
-{
-    static String applied;
-    static String lockHash;
-    String h = webUI.otaHash();
-    if (h.isEmpty()) {
-        if (lockHash.isEmpty())
-            for (int i = 0; i < 8; i++) lockHash += String(esp_random(), HEX) + "00000000";
-        h = lockHash.substring(0, 64);
-    }
-    if (h == applied)
-        return;
-    ArduinoOTA.setPasswordHash(h.c_str());
-    applied = h;
-    Serial.println(h == lockHash.substring(0, 64)
-                       ? "[OTA] espota locked: set an admin password and log in once to enable it"
-                       : "[OTA] espota password = admin password");
-}
-
+// espota has no password (user's choice): anyone on the LAN can flash the board.
 void setupOTA()
 {
     if (otaStarted)
@@ -230,7 +210,7 @@ void setupOTA()
     ArduinoOTA.setHostname(wifiMgr.getHostname().c_str());
     ArduinoOTA.setPort(OTA_PORT);
 
-    applyOtaPassword();
+    Serial.println("[OTA] espota: no password");
 
     ArduinoOTA.onStart([]() {
         String type = (ArduinoOTA.getCommand() == U_FLASH) ? "firmware" : "filesystem";
@@ -426,8 +406,6 @@ void loop()
     webUI.task();
 
     if (otaStarted) {
-        static unsigned long lastPw = 0;
-        if (millis() - lastPw > 1000) { lastPw = millis(); applyOtaPassword(); }   // follows password changes
         ArduinoOTA.handle();
     }
 

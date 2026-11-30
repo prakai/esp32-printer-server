@@ -17,7 +17,6 @@ public:
   WebUI(WiFiManager& wifi, UsbPrinter& printer, PrintServer& printSvr);
 
   void begin();
-  String otaHash() const { return _auth.otaHash(); }   // espota password hash ("" = locked)
   void task();
 
 private:
@@ -29,7 +28,6 @@ private:
   PrintServer&  _printSvr;
   Auth          _auth;
 
-  bool   _otaRejected;
   String _otaError;
 
   // --- Auth helpers ---
