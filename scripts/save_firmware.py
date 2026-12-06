@@ -1,6 +1,6 @@
 # PlatformIO post-build script: copy the built firmware to
-#   firmware/usb-network-printer-server-<FW_VERSION>-<YYYYMMDD>.bin          (app, for OTA / web upload)
-#   firmware/usb-network-printer-server-<FW_VERSION>-<YYYYMMDD>.factory.bin  (full image, flash at 0x0)
+#   firmware/usb-network-printer-server-<board>-<FW_VERSION>-<YYYYMMDD>.bin          (app, for OTA / web upload)
+#   firmware/usb-network-printer-server-<board>-<FW_VERSION>-<YYYYMMDD>.factory.bin  (full image, flash at 0x0)
 import os
 import re
 import shutil
@@ -22,7 +22,9 @@ def save_firmware(source, target, env):
     project_dir = env.subst("$PROJECT_DIR")
     out_dir = os.path.join(project_dir, "firmware")
     os.makedirs(out_dir, exist_ok=True)
-    base = "%s-%s-%s" % (PREFIX, _version(project_dir), datetime.now().strftime("%Y%m%d"))
+    # board in the name (custom_fw_board in platformio.ini): a 16MB image on a 4MB board, or the reverse, won't boot
+    base = "%s-%s-%s-%s" % (PREFIX, env.GetProjectOption("custom_fw_board"), _version(project_dir),
+                            datetime.now().strftime("%Y%m%d"))
     for src_name, suffix in (("firmware.bin", ".bin"), ("firmware.factory.bin", ".factory.bin")):
         src = os.path.join(build_dir, src_name)
         if not os.path.isfile(src):
