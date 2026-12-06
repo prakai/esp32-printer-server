@@ -22,6 +22,8 @@ public:
   void task();
 
   bool hasCustomPassword() const { return _customPass; }
+  // BOOT key: 0 not pressed, 1 holding, 2 armed (reset runs on release); drives the status LED
+  uint8_t bootHold() const { return _armed ? 2 : (_holdStartMs ? 1 : 0); }
   String getUser() const { return _user; }
 
   // Returns a token on successful login; on failure errOut holds a human-readable reason
@@ -56,6 +58,7 @@ private:
 
   // BOOT key long-press factory reset
   unsigned long _holdStartMs;
+  bool          _armed;
 
   void   _loadOrCreate();
   void   _save();

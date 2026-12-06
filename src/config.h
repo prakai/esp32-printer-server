@@ -192,7 +192,8 @@
 #define AUTH_LOCKOUT_MAX_MS      (30 * 60 * 1000UL)   // Lockout duration cap 30 minutes
 #define AUTH_SESSION_COOKIE      "PSID"
 
-// Forgot-password rescue: hold the BOOT key (GPIO0) for 10 seconds to clear the admin password.
+// Forgot-password rescue: hold the BOOT key (GPIO0) 10 s (LED flashes red), release -> admin password,
+// server name and AP password back to defaults, restart with the setup hotspot open.
 // Must be held continuously; random glitches on a floating pin can't trigger it. Boards without a physical button set -1 to disable.
 #define AUTH_FACTORY_RESET_PIN   0
 #define AUTH_FACTORY_HOLD_MS     10000

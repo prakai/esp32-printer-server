@@ -46,6 +46,10 @@
 
 Features g_feat;
 volatile bool g_bootShortPress = false;  // set by Auth::task() (BOOT button), handled in loop()
+volatile bool g_bootReset = false;       // BOOT held 10 s then released, handled in loop()
+// Survives ESP.restart() (not power-on): open the setup hotspot after a BOOT reset
+#define AP_ON_BOOT_MAGIC 0xB007A9u
+RTC_NOINIT_ATTR uint32_t g_apOnBoot;
 
 // --- Global objects ---
 UsbPrinter usbPrinter;
@@ -311,6 +315,10 @@ void setup()
     // 2. WiFi
     Serial.println("=== Initializing WiFi ===");
     wifiMgr.begin();
+    if (g_apOnBoot == AP_ON_BOOT_MAGIC) {   // after a BOOT reset
+        g_apOnBoot = 0;
+        wifiMgr.openApManual();
+    }
     Serial.println();
 
     // 3. Network services (when WiFi is already connected at boot)
@@ -392,6 +400,14 @@ void loop()
         g_bootShortPress = false;
         wifiMgr.openApManual();
     }
+    if (g_bootReset) {
+        Serial.println("[SYS] BOOT reset: admin password, server name, AP password -> defaults, restarting");
+        webUI.bootReset();
+        ledSet({0, 0, 0});
+        g_apOnBoot = AP_ON_BOOT_MAGIC;
+        delay(200);
+        ESP.restart();
+    }
 
     // WiFi connects only after web provisioning - start mDNS and OTA late here.
     // Note: in AP provisioning mode, background connect attempts make isConnected() change before getMode(); check both.
@@ -423,7 +439,7 @@ void loop()
         }
     }
 
-    ledTick(g_otaBusy, (int)usbPrinter.getState(), wifiMgr.isConnected(),
+    ledTick(webUI.bootHold(), g_otaBusy, (int)usbPrinter.getState(), wifiMgr.isConnected(),
             printSvr.getCurrentJob().active);
 
     // Diagnostic heartbeat: print status every 3 seconds (confirms firmware is alive, no crash reboot)

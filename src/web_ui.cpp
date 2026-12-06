@@ -351,6 +351,12 @@ void WebUI::_handleChangePass() {
   _server.send(200, "application/json; charset=utf-8", "{\"success\":true}");
 }
 
+void WebUI::bootReset() {
+  _auth.clearPassword();
+  serverNameSave("");
+  apPassSave("");
+}
+
 void WebUI::_handleFactoryReset() {
   // Factory reset is allowed even "before the default password is changed" (it is itself the fallback)
   if (!_requireAuth(true)) return;
@@ -983,7 +989,8 @@ label.sw input{width:16px;height:16px;accent-color:var(--acc)}
         <input type="password" id="pw-new2" placeholder="Repeat new password" autocomplete="new-password">
         <div class="btns"><button class="btn btn-primary btn-sm" onclick="changePwd()">Save new password</button></div>
         <div class="hint">Changing the password logs out all sessions (this browser logs in again automatically).
-          <b>Forgot it?</b> Hold the BOOT button on the device for 10 seconds to clear the password.</div>
+          <b>Forgot it?</b> Hold BOOT until the LED flashes red (10 s), then release: the admin password, server name and
+          AP password go back to defaults and the setup hotspot opens.</div>
       </div>
 
       <div class="card" id="ota-card">
@@ -1085,8 +1092,7 @@ label.sw input{width:16px;height:16px;accent-color:var(--acc)}
     <div class="btns"><button class="btn btn-primary" style="flex:1" onclick="doLogin()">Log in</button></div>
     <div class="hint" id="lgMsg"></div>
     <div class="hint" style="border-top:1px solid var(--line);padding-top:10px;margin-top:12px">
-      New devices: user <b>admin</b> / password <b>admin</b>.<br>
-      Forgot the password: hold the BOOT button for 10 seconds.
+      Forgot the password: hold BOOT until the LED flashes red (10 s), then release.
     </div>
   </div>
 </div>
@@ -1518,6 +1524,7 @@ void WebUI::_handleOtaUpload() {
 
   if (up.status == UPLOAD_FILE_START) {
     _otaError = "";
+    _otaOk = false;
     // No auth (user's choice): anyone on the LAN can upload firmware.
 
     Serial.printf("[OTA] Writing: %s\n", up.filename.c_str());
@@ -1553,6 +1560,7 @@ void WebUI::_handleOtaUpload() {
       otaResumePrintTask();
     } else {
       Serial.println("[OTA] Write complete");
+      _otaOk = true;
       // The success path currently calls ESP.restart() right after in _handleOta(), so in theory not resuming doesn't matter,
       // but resume here anyway to keep state symmetric: if the success path ever stops rebooting immediately, the print task won't be left suspended.
       otaResumePrintTask();
@@ -1569,11 +1577,12 @@ void WebUI::_handleOtaUpload() {
 
 void WebUI::_handleOta() {
   // A POST without a file never enters the upload callback: refuse it, or anyone on the LAN could reboot the device endlessly.
-  // Update.isFinished() is also true before any upload (size 0 == progress 0), so require a non-empty image.
-  if (!_otaError.length() && (!Update.isFinished() || Update.size() == 0)) {
+  // Update state can't tell: a successful Update.end() resets size() to 0, so use the flag set on success.
+  if (!_otaError.length() && !_otaOk) {
     _otaError = "No firmware file received";
   }
   if (_otaError.length()) {
+    _otaOk = false;
     otaResumePrintTask();
     Update.abort();
     String j = "{\"success\":false,\"error\":\"" + _jsonEscape(_otaError) + "\"}";

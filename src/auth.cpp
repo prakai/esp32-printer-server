@@ -6,6 +6,7 @@
 #include <mbedtls/sha256.h>
 
 extern volatile bool g_bootShortPress;   // defined in main.cpp
+extern volatile bool g_bootReset;        // defined in main.cpp
 
 // ---------------------------------------------------------------
 static void toHex(const uint8_t* in, size_t len, String& out) {
@@ -49,6 +50,7 @@ void Auth::begin() {
   _lockUntilMs    = 0;
   _lockDurationMs = AUTH_LOCKOUT_BASE_MS;
   _holdStartMs    = 0;
+  _armed          = false;
   _customPass     = false;
 
   _loadOrCreate();
@@ -282,29 +284,22 @@ void Auth::task() {
   }
 
 #if AUTH_FACTORY_RESET_PIN >= 0
-  // Hold the BOOT key to restore the factory password - the only rescue when the password is forgotten.
-  // Internal pull-up + "held continuously" required, released resets to zero, random glitches on a floating pin can't trigger it.
-  // v2.9.7: waiting for release after trigger is now non-blocking (old version delayed up to 30 s in loop(),
-  // stalling WiFi management, web page and OTA).
-  static bool waitRelease = false;
+  // Hold BOOT AUTH_FACTORY_HOLD_MS to arm the reset (LED flashes red); it runs on release, in the main loop.
+  // Internal pull-up + "held continuously" required: random glitches on a floating pin can't trigger it.
   if (digitalRead(AUTH_FACTORY_RESET_PIN) == LOW) {
-    if (waitRelease) return;
     if (_holdStartMs == 0) {
       _holdStartMs = millis();
-      Serial.printf("[Auth] BOOT pressed, keep holding for %u s to clear the admin password\n",
-                    (unsigned)(AUTH_FACTORY_HOLD_MS / 1000));
-    } else if (millis() - _holdStartMs >= AUTH_FACTORY_HOLD_MS) {
-      Serial.println("[Auth] BOOT long press reached -> clearing admin password");
-      clearPassword();
-      _holdStartMs = 0;
-      waitRelease = true;
+      if (!_holdStartMs) _holdStartMs = 1;   // 0 means "not pressed"
+      Serial.printf("[Auth] BOOT pressed, hold %u s to arm the reset\n", (unsigned)(AUTH_FACTORY_HOLD_MS / 1000));
+    } else if (!_armed && millis() - _holdStartMs >= AUTH_FACTORY_HOLD_MS) {
+      _armed = true;
+      Serial.println("[Auth] BOOT reset armed: release BOOT to reset");
     }
-  } else {
-    // Released before the 10 s reset fired -> short press: main loop opens the setup AP
-    if (_holdStartMs && !waitRelease && millis() - _holdStartMs >= BOOT_SHORT_MIN_MS)
-      g_bootShortPress = true;
+  } else if (_holdStartMs) {
+    if (_armed) g_bootReset = true;                                                   // long hold released
+    else if (millis() - _holdStartMs >= BOOT_SHORT_MIN_MS) g_bootShortPress = true;  // short press: open setup AP
     _holdStartMs = 0;
-    waitRelease = false;
+    _armed = false;
   }
 #endif
 }

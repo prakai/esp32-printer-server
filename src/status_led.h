@@ -4,7 +4,7 @@
 // the Arduino part drives the LED with the core's rgbLedWrite() (RMT).
 #include <stdint.h>
 
-enum LedPat : uint8_t { PAT_OFF, PAT_STEADY, PAT_BEACON5, PAT_DOUBLE3, PAT_LONG1 };
+enum LedPat : uint8_t { PAT_OFF, PAT_STEADY, PAT_BEACON5, PAT_DOUBLE3, PAT_LONG1, PAT_FAST };
 
 // Is the LED lit at time `ms` for pattern `p`?
 inline bool ledPatOn(LedPat p, uint32_t ms) {
@@ -13,6 +13,7 @@ inline bool ledPatOn(LedPat p, uint32_t ms) {
     case PAT_BEACON5: return (ms % 5000) < 80;                        // short blink every 5 s
     case PAT_DOUBLE3: { uint32_t t = ms % 3000; return t < 80 || (t >= 200 && t < 280); } // double blink every 3 s
     case PAT_LONG1:    return (ms % 2000) < 1000;                      // 1 s on / 1 s off
+    case PAT_FAST:     return (ms % 200) < 100;                        // 5 Hz flash
     default:           return false;
   }
 }
@@ -34,11 +35,14 @@ inline int32_t& ledLast() { static int32_t v = -1; return v; }   // packed RGB l
 inline void ledSet(LedColor c) { ledLast() = -1; rgbLedWrite(LED_PIN, c.r, c.g, c.b); }
 
 // Call from loop(). printerState: PrinterState value (0 disconnected, 1 init, 2 ready, 3 busy, 4 error).
-inline void ledTick(bool ota, int printerState, bool netOnline, bool printing) {
+// bootHold: 0 not pressed, 1 holding BOOT, 2 reset armed (Auth::bootHold()).
+inline void ledTick(uint8_t bootHold, bool ota, int printerState, bool netOnline, bool printing) {
   LedColor c = {0, 0, 0};
   LedPat p = PAT_OFF;
   {
-    if (ota)                    { c = LED_WHITE;  p = PAT_STEADY; }
+    if (bootHold == 2)          { c = LED_RED;    p = PAT_FAST; }
+    else if (bootHold == 1)     { c = LED_WHITE;  p = PAT_LONG1; }
+    else if (ota)               { c = LED_WHITE;  p = PAT_STEADY; }
     else if (printerState == 4) { c = LED_RED;    p = PAT_STEADY; }
     else if (printerState < 2)  { c = LED_RED;    p = PAT_BEACON5; }
     else if (!netOnline)        { c = LED_YELLOW; p = PAT_DOUBLE3; }

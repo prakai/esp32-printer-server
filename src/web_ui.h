@@ -18,6 +18,8 @@ public:
 
   void begin();
   void task();
+  uint8_t bootHold() const { return _auth.bootHold(); }
+  void bootReset();   // BOOT long press: admin password, server name, AP password back to defaults
 
 private:
   WebServer     _server;
@@ -29,6 +31,7 @@ private:
   Auth          _auth;
 
   String _otaError;
+  bool   _otaOk = false;   // set when Update.end() succeeded (Update.size() is 0 again by then)
 
   // --- Auth helpers ---
   String _reqToken();          // Get session token from Cookie / Authorization

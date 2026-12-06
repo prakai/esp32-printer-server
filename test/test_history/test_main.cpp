@@ -1,4 +1,4 @@
-// Runs on the PC (pio test -e native) or on the board (pio test -e usb)
+// Runs on the PC (pio test -e native) or on the board (pio test -e n16r8)
 #include <unity.h>
 #include "../../src/job_history.h"
 #include "../../src/status_led.h"
@@ -32,6 +32,9 @@ void test_led_patterns() {
   TEST_ASSERT_TRUE(ledPatOn(PAT_DOUBLE3, 3000));
   TEST_ASSERT_TRUE(ledPatOn(PAT_LONG1, 500));
   TEST_ASSERT_FALSE(ledPatOn(PAT_LONG1, 1500));
+  TEST_ASSERT_TRUE(ledPatOn(PAT_FAST, 0));
+  TEST_ASSERT_FALSE(ledPatOn(PAT_FAST, 100));
+  TEST_ASSERT_TRUE(ledPatOn(PAT_FAST, 200));
   TEST_ASSERT_TRUE(ledPatOn(PAT_STEADY, 12345));
   TEST_ASSERT_FALSE(ledPatOn(PAT_OFF, 0));
 }
@@ -71,7 +74,7 @@ static int runAll() {
   return UNITY_END();
 }
 
-#ifdef ARDUINO   // on the board: pio test -e usb
+#ifdef ARDUINO   // on the board: pio test -e n16r8
 #include <Arduino.h>
 void setup() { delay(2000); runAll(); }
 void loop() {}
